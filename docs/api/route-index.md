@@ -25,17 +25,19 @@ source_of_truth:
 | `/internal/identity/v1/revalidate` | `POST`，触发在线身份重验 | 独立身份重验 token；不是管理 JWT | 有 |
 | `/api/v1/auth/status` | `GET`，查询认证状态 | 可选 JWT | 有 |
 | `/api/v1/auth/login`、`/api/v1/auth/register` | `POST`，登录或注册 Web 账户 | 不要求 JWT；共享 IP 限流 | 有 |
-| `/api/v1/status` | `GET`，服务器及频道统计 | JWT | **未覆盖** |
-| `/api/v1/servers`、`/api/v1/servers/{id}` | `GET`，列表或详情；`POST` 集合，`PATCH`/`DELETE` 单项 | `GET` 需 JWT；其余要求 `admin` JWT | 有 |
+| `/api/v1/status` | `GET`，活动服务器及实时频道统计 | JWT | 有 |
+| `/api/v1/servers`、`/api/v1/servers/{id}` | `GET` 列表或详情；`PATCH` 单项；保留 `POST`/`DELETE`，但不允许创建或删除实例 | `GET` 需 JWT；其余要求 `admin` JWT | 有 |
 | `/api/v1/servers/{id}/config` | `GET`/`PATCH`，读写服务器配置 | `GET` 需 JWT；`PATCH` 要求 `admin` JWT | 有 |
 | `/api/v1/servers/{id}/channels`、`/api/v1/servers/{id}/channels/{channelId}` | `GET` 集合读取频道树；`POST` 集合，`PATCH`/`DELETE` 单项 | `GET` 需 JWT；其余要求 `admin` JWT | 有 |
 | `/api/v1/servers/{id}/channels/{channelId}/acl` | `GET`/`PUT`，读写频道 ACL | `admin` JWT | 有 |
 | `/api/v1/servers/{id}/users` | `GET`，查看在线 Mumble 会话；敏感值仅对管理员提供 | JWT | 有；见下方差异 |
 | `/api/v1/servers/{id}/users/{sessionId}/{kick,mute,ban}` | `POST`，三条独立的会话管理路由 | `admin` JWT | 有 |
 | `/api/v1/servers/{id}/bans`、`/api/v1/servers/{id}/bans/{banId}` | `GET`/`POST` 集合，`DELETE` 单项 | `admin` JWT | 有 |
-| `/api/v1/servers/{id}/registered-users`、`/api/v1/servers/{id}/registered-users/{userId}` | `GET`/`POST` 集合，`PATCH`/`DELETE` 单项，管理已注册 Mumble 用户 | `admin` JWT | **未覆盖** |
+| `/api/v1/servers/{id}/registered-users`、`/api/v1/servers/{id}/registered-users/{userId}` | `GET`/`POST` 集合，`PATCH`/`DELETE` 单项，管理已注册 Mumble 用户 | `admin` JWT | 有 |
 | `/api/v1/users`、`/api/v1/users/{id}` | `GET` 集合，`PATCH`/`DELETE` 单项，管理 Web 账户 | `admin` JWT | 有 |
 | `/api/v1/meta/config` | `GET`/`PATCH`，读写实例级配置 | `admin` JWT | **未覆盖** |
+
+实例作用域只接受活动 ID `1`。JWT/RBAC 通过后，非法或零 ID 为 `400 invalid_server_id`，合法的非活动 ID 为 `404 server_not_found`。保留的创建和默认实例删除操作返回 `409`，不会写库。
 
 ## 已核对的契约差异
 

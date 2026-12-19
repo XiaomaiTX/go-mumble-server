@@ -16,8 +16,8 @@ source_of_truth:
 
 ## Summary
 
-- Virtual server record CRUD via REST API and Vuetify UI. The live Mumble runtime uses ID `1`; creating a record does not start another instance. See the [architecture overview](../../architecture/overview.md).
-- Channel CRUD within virtual servers
+- One logical server (ID `1`) is available in the runtime, REST API and Vuetify UI. Historical instance records are retained but not served. See the [architecture overview](../../architecture/overview.md).
+- Channel CRUD for the live server (temporary channels are created by native clients only)
 - Config migration from TOML to SQLite (meta_config, server_configs)
 - Bans API and UI
 - ACL and groups persistence and API (editable UI), full Mumble-compatible evaluator
@@ -32,18 +32,18 @@ source_of_truth:
 - `internal/config/dbconfig.go` for loading/updating DB config
 - Server startup loads meta + server config from DB; TOML used for bootstrap (DB path, TLS paths, log level)
 
-### Phase 2: Virtual server CRUD
-- REST: POST/GET/PATCH/DELETE /api/v1/servers
-- Frontend: CreateServerDialog, EditServerDialog, delete confirmation
-- Servers list page with toolbar Create button and per-card actions
+### Single logical server
+- The server collection is still an array; it only lists ID `1`. Collection POST and DELETE of ID `1` are retained as conflict responses.
+- Server-scoped routes reject invalid IDs and do not serve other valid IDs. Old Web links show an unavailable page rather than switching to ID `1`.
+- Startup restores a soft-deleted default instance, preserving its configuration and certificate.
 
 ### Phase 3: Channel CRUD
 - REST: POST/PATCH/DELETE /api/v1/servers/{id}/channels, channels/{channelId}
-- Channel manager wired to REST via GetChannelManager
+- Live Core owns channel mutations; REST includes existing temporary nodes but cannot create them or change channel types.
 - Frontend: CreateChannelDialog, EditChannelDialog, context menu on channel nodes
 
 ### Phase 4: ACL and groups
-- Protocol correctness: Channel ID 0 = root channel (required by Mumble). `ChannelState` always emits `channel_id` (including 0); root omits `parent` (proto2 optional). `UserState` **snapshots** (join/roster sync via `userToState`) always emit `session` and `channel_id` (including users in root); **delta echoes** (mute toggles, ACL suppress refreshes, etc.) omit `channel_id` unless a move was requested — see [0007](0007-userstate-field-presence.md). Handlers (ACL, VoiceTarget, PermissionQuery) treat 0 as root. The channel manager auto-migrates pre-existing databases where root has the wrong ID.
+- Protocol correctness: Channel ID 0 = root channel (required by Mumble). Native channel creation omits `channel_id`; snapshots or edits that reference root emit `channel_id=0`. Root snapshots omit `parent` (proto2 optional). `UserState` **snapshots** (join/roster sync via `userToState`) always emit `session` and `channel_id` (including users in root); **delta echoes** (mute toggles, ACL suppress refreshes, etc.) omit `channel_id` unless a move was requested — see [0007](0007-userstate-field-presence.md). Handlers (ACL, VoiceTarget, PermissionQuery) treat 0 as root. The channel manager auto-migrates pre-existing databases where root has the wrong ID.
 - DB models: `channel_groups`, `channel_acls` (with `eval_here`, `invert` for selector modifiers)
 - REST: GET/PUT /api/v1/servers/{id}/channels/{channelId}/acl
 - ACLDialog (editable) in channel context menu — add/remove groups and ACL rules, permission checkboxes
@@ -63,7 +63,7 @@ source_of_truth:
 ### Phase 6: Registered Mumble users
 - DB model: `registered_users`
 - REST: GET/POST/PATCH/DELETE /api/v1/servers/{id}/registered-users
-- Registered users section on server detail
+- Registered users section on server detail; retired IDs are never reassigned, and unregistering immediately revokes the corresponding Core sessions. Old ACL/Group references are retained.
 
 ### Phase 7: Server config editor
 - REST: GET/PATCH /api/v1/servers/{id}/config, GET/PATCH /api/v1/meta/config

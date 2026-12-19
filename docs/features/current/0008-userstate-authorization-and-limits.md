@@ -43,12 +43,10 @@ missing checks had gone unnoticed.
 `joinChannelFor` applies the same capacity rule at connect time and falls back to
 root, so a full default channel cannot wedge a login.
 
-**Identifying SuperUser.** Murmur reserves registered user ID 0 for SuperUser and
-uses -1 for unregistered users. Here 0 already means "unregistered", so SuperUser
-is identified by the reserved name (`mumble.SuperUserName`) and the flag is only
-set for a connection that authenticated against a real account — an anonymous
-client claiming the name is rejected with `RejectWrongUserPW`, otherwise the
-immunity would be free to take.
+**Identifying SuperUser.** Murmur reserves registered user ID 0 for SuperUser.
+This project uses ID `0` for anonymous sessions and does not implement a native
+SuperUser account. Privileged checks use the explicit, trusted `IsSuperUser`
+flag, not a display name; an anonymous login using the reserved name is rejected.
 
 ## Permission layer fixes
 
@@ -59,9 +57,9 @@ zero-valued primary key out of an INSERT — naming it in `Select` does not chan
 that — so a brand new server got a root at ID 1. Every root-scoped check
 (`Ban`, `Kick`, `Register`, `ResetUserContent`, the seeded default ACLs) therefore
 resolved against a channel that did not exist and silently fell back to defaults.
-`channel.Manager.load` now runs the existing `fixRootID` migration on the row it
-just created, so the root is at 0 from the first start. The REST `GetChannels`
-endpoint no longer seeds a root of its own; it goes through the manager.
+[Root initialization](../../../internal/channel/manager.go) explicitly inserts ID
+`0` or migrates a legacy root in one transaction. It stops when the root slot
+belongs to a different instance instead of overwriting history.
 
 ### The ancestor walk stopped short of root
 

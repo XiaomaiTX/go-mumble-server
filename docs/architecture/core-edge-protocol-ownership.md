@@ -26,4 +26,6 @@ source_of_truth:
 
 [接入分派](../../internal/edge/ingress.go)定义控制消息如何在本地处理或转交，不能从一个消息名称推断其全部业务逻辑都属于单侧。[远端会话入口](../../internal/mumble/remoteedge.go)和[控制传输](../../internal/cluster/control.go)负责按带代次的会话引用投递；初始同步有 flush 确认，终止控制消息使用排序并关闭的组合操作。Core epoch 与 Edge 实例代次属于内部链路，详见[数据与契约](data-and-contracts.md)。
 
+兼容能力通过 Hello/Ack 交集启用。`audio_policy_v1` 同步 Core 的服务器展示快照及按会话代次的混合加密传输策略；`user_stats_v1` 限频上报已采集的连接统计，由 Core 执行所有可见性判断。指标背压不会阻塞控制消息，不跨 Core–Edge 传递客户端证书原文、套接字或加密状态。旧端不接收未知消息，缺失指标不伪造零。
+
 具体行为以当前实现及对应测试为准。做传输变更时同时检查本地和远端路径；两者的探测等细节不应仅因所有权相同就被视为已互操作。部署见 [Core / Edge 指南](../guides/core-edge-deployment.md)。

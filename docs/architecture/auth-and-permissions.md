@@ -37,6 +37,12 @@ REST 登录使用 `users` 表的账号。注册时，账号表为空则授予首
 
 频道权限由 Core 的 ACL 计算，不以 REST JWT 或管理界面的 `is_admin` 展示标记作为依据。计算沿根到目标频道的路径按 `priority, id` 应用条目，区分本频道与子频道作用域，结合组、稳定用户 ID、会话属性、访问令牌或证书选择器。`InheritACL` 不是直接截断祖先链；权限评估错误时拒绝授权。对用合成 ID 登录的 REST 管理员，当前数据库角色参与 ACL（如 `admin` 组匹配和默认 `Write`），不是一个跳过 ACL 的通行证。
 
+
+### 原生管理
+
+- `QueryUsers` 要求在至少一个频道有 `Write`，仅从当前身份权威返回可用的稳定 `(id, name)`；不把匿名会话、注销账号或状态不明的目录结果当作注册身份。ID `0` 不对应本地 SuperUser，也不按显示名授予特权。Web 合成 ID 和原生工具无法保真编辑的高位 ID 继续由相应管理平面处理。
+- 原生 ACL 的读取和写入需要目标或根 `Write`。有 REST 专用字段、不可往返的选择器或 ID 时使用 Web/REST；旧快照不能覆盖新的规则，且临时频道 ACL 不可持久化编辑。REST `inherit_acls` 为可选，省略不改变继承。
+- 原生 `UserList` 需要根 `Register`，管理活动本地账户；不会读取非当前权威的账户或向外部身份源写回。注销同步撤回当前稳定身份的在线和同步中会话；旧数字的 ACL 引用保留，不分配给新账号。混用或切换本地与外部身份前需审查 ACL 数字引用。
 ## 关键入口
 
 - [REST 路由分组](../../internal/rest/router.go)、[JWT 校验](../../internal/middleware/auth.go)、[角色变更与账号删除](../../internal/service/user.go)。

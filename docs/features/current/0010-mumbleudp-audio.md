@@ -26,6 +26,6 @@ source_of_truth:
 
 ## 兼容性
 
-Legacy 客户端继续使用 Legacy Audio；Mumble 1.5 客户端使用 Protobuf Audio。mixed-crypto 频道可以强制 TCP 回退，但不会改变接收者协商的音频格式。
+Legacy 客户端继续使用 Legacy Audio；Mumble 1.5 客户端使用 Protobuf Audio。mixed-crypto 频道可以强制 TCP 回退，但不会改变接收者协商的音频格式。Core 统一决定混合加密连通分量的传输策略；协商 `audio_policy_v1` 的远端 Edge 同步抑制相应的已认证 UDP Ping，并使用 Core 下发的人数及容量快照。旧端可继续连接，但升级完成前其探测行为可能不同。
 
 字段定义、编解码约束、自动验证和真实客户端验收清单见[实施与验收记录](../../spec/draft/0013-mumbleudp-audio-validation.md)。

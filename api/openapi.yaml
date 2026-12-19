@@ -3,12 +3,52 @@ info:
   title: go-mumble-server REST API
   version: 0.2.0
   description: |
-    Management API for the Mumble voice chat server.
+    Management API for the Mumble voice chat server. Only logical server ID `1` is active.
+    For server-scoped operations, malformed or zero IDs return `400 invalid_server_id`,
+    and other valid IDs return `404 server_not_found`, after authentication and authorization.
     Many write and sensitive-read operations require the **admin** role (see operation descriptions).
     Authenticated non-admin users have read-only access to servers, channels, and config; connected users list is returned with sensitive fields (address, certificate_hash) omitted for non-admins.
 
 components:
+  responses:
+    InvalidServerId:
+      description: Invalid server ID (`invalid_server_id`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    ServerNotFound:
+      description: No active instance at that ID (`server_not_found`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  parameters:
+    ActiveServerID:
+      name: id
+      in: path
+      required: true
+      description: The active instance is ID 1.
+      schema: { type: integer, minimum: 1, maximum: 4294967295 }
+    RegisteredUserID:
+      name: userId
+      in: path
+      required: true
+      description: Stable Mumble registered user ID; not the SQLite row ID.
+      schema: { type: integer, minimum: 1, maximum: 2147483647 }
   schemas:
+    RegisteredUser:
+      type: object
+      properties:
+        id: { type: integer, description: Internal row ID }
+        user_id: { type: integer, minimum: 1, maximum: 2147483647 }
+        name: { type: string }
+        email: { type: string }
+        last_channel_id: { type: integer }
+    ErrorEnvelope:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string }
     ConnectedUser:
       type: object
       description: A connected Mumble user (for channel tree display)
@@ -20,7 +60,7 @@ components:
         user_id:
           type: integer
           format: uint32
-          description: Mumble user ID (0 = SuperUser; 0x80000000+ = API user)
+          description: Mumble identity ID (0 = guest; 0x80000000+ can represent a local Web account)
         name:
           type: string
           description: Display name
@@ -242,37 +282,36 @@ paths:
                   status:
                     type: string
                     example: ok
+  /api/v1/status:
+    get:
+      summary: Get statistics for the active server
+      operationId: getStatus
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Active server and live channel counts, with service ports
   /api/v1/servers:
     get:
-      summary: List virtual servers
+      summary: List the active server
       operationId: listServers
       security:
         - bearerAuth: []
       responses:
         '200':
-          description: List of virtual servers
+          description: Array containing only the active server (ID 1)
     post:
-      summary: Create virtual server
-      description: Requires admin role.
+      summary: Server creation is disabled
+      description: Requires admin role. Retained only for existing API consumers.
       operationId: createServer
       security:
         - bearerAuth: []
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                name: { type: string }
-                host: { type: string }
-                port: { type: integer }
-                max_users: { type: integer }
-                welcome_text: { type: string }
       responses:
-        '201':
-          description: Created
-        '400':
-          description: Invalid request
+        '409':
+          description: Only the default server is supported (`server_creation_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /api/v1/servers/{id}:
     parameters:
       - name: id
@@ -289,7 +328,9 @@ paths:
         '200':
           description: Virtual server
         '404':
-          description: Not found
+          $ref: '#/components/responses/ServerNotFound'
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
     patch:
       summary: Update virtual server
       description: Requires admin role.
@@ -311,18 +352,25 @@ paths:
         '200':
           description: Updated
         '404':
-          description: Not found
+          $ref: '#/components/responses/ServerNotFound'
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
     delete:
-      summary: Delete virtual server
-      description: Requires admin role.
+      summary: The active server cannot be deleted
+      description: Requires admin role. Retained only for existing API consumers.
       operationId: deleteServer
       security:
         - bearerAuth: []
       responses:
-        '204':
-          description: Deleted
+        '409':
+          description: The active server is protected (`default_server_protected`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
         '404':
-          description: Not found
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/config:
     parameters:
       - name: id
@@ -342,6 +390,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServerConfig'
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
     patch:
       summary: Update server config
       description: Requires admin role.
@@ -376,6 +428,10 @@ paths:
       responses:
         '204':
           description: Updated
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/bans:
     get:
       summary: List bans
@@ -392,6 +448,10 @@ paths:
       responses:
         '200':
           description: List of bans
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
     post:
       summary: Add ban
       description: Requires admin role.
@@ -418,6 +478,10 @@ paths:
       responses:
         '201':
           description: Created
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/bans/{banId}:
     parameters:
       - name: id
@@ -439,6 +503,10 @@ paths:
       responses:
         '204':
           description: Deleted
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/users:
     get:
       summary: List connected users
@@ -461,6 +529,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ConnectedUser'
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/users/{sessionId}/kick:
     post:
       summary: Kick connected user
@@ -491,6 +563,8 @@ paths:
           description: Kicked
         '404':
           description: User not found
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
   /api/v1/servers/{id}/users/{sessionId}/mute:
     post:
       summary: Mute or unmute connected user
@@ -522,6 +596,8 @@ paths:
           description: Updated
         '404':
           description: User not found
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
   /api/v1/servers/{id}/users/{sessionId}/ban:
     post:
       summary: Ban and kick connected user
@@ -552,6 +628,106 @@ paths:
           description: Banned and kicked
         '404':
           description: User not found
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+  /api/v1/servers/{id}/registered-users:
+    parameters:
+      - $ref: '#/components/parameters/ActiveServerID'
+    get:
+      summary: List active local Mumble registrations
+      description: Requires admin role.
+      operationId: listRegisteredUsers
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Active local accounts (credentials omitted)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RegisteredUser' }
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+    post:
+      summary: Create a local Mumble registration
+      description: Requires admin role. Stable IDs are not reused.
+      operationId: createRegisteredUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, password]
+              properties:
+                name: { type: string }
+                password: { type: string, format: password }
+                email: { type: string }
+      responses:
+        '201':
+          description: Registration created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegisteredUser' }
+        '400':
+          description: Invalid ID or request
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '409':
+          description: Name in use (`registered_user_name_in_use`) or ID space exhausted (`registered_user_id_exhausted`)
+        '503':
+          description: Temporary database contention (`registered_user_store_busy`)
+  /api/v1/servers/{id}/registered-users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/ActiveServerID'
+      - $ref: '#/components/parameters/RegisteredUserID'
+    patch:
+      summary: Update a local Mumble registration
+      description: Requires admin role.
+      operationId: updateRegisteredUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                password: { type: string, format: password }
+                email: { type: string }
+      responses:
+        '204':
+          description: Updated
+        '400':
+          description: Invalid ID or request
+        '404':
+          description: No active server or registered account
+        '409':
+          description: Name in use (`registered_user_name_in_use`)
+        '503':
+          description: Temporary database contention (`registered_user_store_busy`)
+    delete:
+      summary: Retire a local Mumble registration
+      description: Requires admin role. Idempotent. Invalidates active and syncing Core sessions for this local identity, retains its numeric ACL references and never reissues its ID.
+      operationId: deleteRegisteredUser
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Registered identity retired or already absent
+        '400':
+          description: Invalid ID
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '503':
+          description: Temporary database contention (`registered_user_store_busy`)
   /api/v1/servers/{id}/channels:
     get:
       summary: Get channel tree
@@ -566,13 +742,17 @@ paths:
             type: integer
       responses:
         '200':
-          description: Channel tree
+          description: Live Core channel tree, including temporary channels
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: '#/components/schemas/ChannelNode'
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
     post:
       summary: Create channel
       description: Requires admin role.
@@ -596,11 +776,17 @@ paths:
                 name: { type: string }
                 description: { type: string }
                 position: { type: integer }
-                is_temporary: { type: boolean }
+                is_temporary: { type: boolean, description: Must be false (temporary channels are created natively). }
                 max_users: { type: integer }
       responses:
+        '409':
+          description: Channel type operation is not supported (`temporary_channel_native_only`)
         '201':
           description: Created
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/channels/{channelId}:
     parameters:
       - name: id
@@ -629,11 +815,17 @@ paths:
                 description: { type: string }
                 position: { type: integer }
                 max_users: { type: integer }
-                is_temporary: { type: boolean }
+                is_temporary: { type: boolean, description: Optional compatibility field; must match the current channel type. }
                 links: { type: array, items: { type: integer } }
       responses:
+        '409':
+          description: Channel type operation is not supported (`channel_type_immutable`)
         '204':
           description: Updated
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
     delete:
       summary: Delete channel
       description: Requires admin role.
@@ -643,6 +835,10 @@ paths:
       responses:
         '204':
           description: Deleted
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
   /api/v1/servers/{id}/channels/{channelId}/acl:
     parameters:
       - name: id
@@ -669,6 +865,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  inherit_acls: { type: boolean }
                   groups:
                     type: array
                     items:
@@ -696,6 +893,10 @@ paths:
                         invert: { type: boolean, description: "! prefix: invert selector" }
                         grant: { type: integer, description: "Permission bitmask" }
                         deny: { type: integer, description: "Permission bitmask" }
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
     put:
       summary: Replace channel ACL and groups
       description: Requires admin role.
@@ -709,6 +910,7 @@ paths:
               type: object
               required: [groups, acls]
               properties:
+                inherit_acls: { type: boolean, description: Omit to leave inheritance unchanged. }
                 groups:
                   type: array
                   items:
@@ -737,3 +939,9 @@ paths:
       responses:
         '204':
           description: Updated
+        '400':
+          $ref: '#/components/responses/InvalidServerId'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '409':
+          description: Temporary channel ACLs are read-only (`temporary_channel_acl_readonly`)

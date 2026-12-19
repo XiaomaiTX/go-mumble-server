@@ -51,7 +51,7 @@ go-mumble-server 以现代优先级重新构想了 Mumble 服务器:单一静态
 - **文本消息** —— 私聊、频道和全树消息,支持 HTML
 - **耳语 / 语音目标** —— 定向音频发送到特定用户、频道(包括根频道)或组
 - **用户管理** —— 基于证书的身份、注册和服务器密码
-- **虚拟服务器记录** —— 管理 API 可管理多条记录；实时 Mumble 服务使用服务器 ID `1`。见[架构总览](docs/architecture/overview.md)。
+- **单逻辑服务器** —— 运行时和管理 API 只提供 ID `1`；增加 Edge 不会新建逻辑服务器。见[架构总览](docs/architecture/overview.md)。
 - **可协商的安全层级** —— Legacy(OCB2-AES128,默认)、Secure(AES-256-GCM)或 Lite(面向受限设备的明文 UDP);通过 TLS 逐客户端协商。混合模式频道强制走 TCP 隧道中继。
 - **密码安全** —— 注册用户使用 Argon2id 密码哈希,API 用户使用 bcrypt
 - **REST API** —— 服务器管理、监控与集成,Swagger UI 位于 `/docs`

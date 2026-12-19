@@ -313,7 +313,7 @@ Client triggered a context action.
 
 ### Type 18 — UserList
 
-List or modify registered users.
+List or modify active local registrations. Core requires `Register` on root. An empty `users` list queries; a non-empty list updates atomically by stable user ID. An omitted name unregisters, a present nonempty name renames, and an explicit empty name is rejected. Server-managed historical fields cannot be written by clients. This operation does not list or modify external-authority accounts.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -361,13 +361,13 @@ Server broadcasts the preferred codec.
 
 ### Type 22 — UserStats
 
-Request or report detailed user statistics.
+Request or report detailed user statistics. Omit `session` to request self. Requests for another user require root `Ban` or `Enter` in the target's channel. Extended counters, bandwidth and idle time are limited to self, users with root `Ban`, and users in the same channel. Addresses, version/codec details and certificate verification status require self or root `Ban` and `stats_only=false`. The server omits unknown statistics and never sends client certificate DER.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `session` | uint32 | Target user session |
-| `stats_only` | bool | Only basic stats, no certificates |
-| `certificates` | bytes[] | User's certificate chain (DER) |
+| `stats_only` | bool | Suppress sensitive details without suppressing eligible packet statistics |
+| `certificates` | bytes[] | Upstream DER chain field; not returned by this server |
 | `from_client` | Stats | Client→server stats |
 | `from_server` | Stats | Server→client stats |
 | `udp_packets` | uint32 | UDP packets |

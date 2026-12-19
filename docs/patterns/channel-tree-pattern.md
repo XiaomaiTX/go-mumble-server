@@ -10,11 +10,8 @@ Mumble organizes voice channels in a hierarchical tree structure. Every server h
 
 **The root channel must always have ID 0.** This is required by the Mumble protocol. Mumble clients will not work correctly if the root channel has any other ID.
 
-- **Database**: The root channel row must be stored with `id = 0`. GORM leaves a zero-valued primary key out of the INSERT — naming it in `Select` does *not* change that — so a freshly created root is auto-assigned an ID and then migrated back to 0 (see *Root ID migration* below).
-- **Locations**: `channel.Manager.load()` in `internal/channel/manager.go` is the only place that creates a root channel. Everything else, including the REST `GetChannels` endpoint, seeds through the manager so the migration always runs.
-- **Never** assign a different ID to the root, and never add migrations or logic that would change it afterwards.
-- **Wire protocol**: `ChannelState` always emits `channel_id` (root = 0); root omits the `parent` field (proto2 optional, so `has_parent()=false` on the client). Non-root channels always include `parent`. `UserState` **snapshots** (join/roster sync) always emit `session` and `channel_id` (users in root have `channel_id` 0); **delta echoes** omit `channel_id` unless the client requested a move — see [0007](../features/current/0007-userstate-field-presence.md). Messages that reference a channel must emit `channel_id` even when 0.
-- **Root ID migration**: `fixRootID` runs on every load. Whenever the row with no parent is not at ID 0, it is moved there along with all child references, ACLs, and groups. This covers both a database written by an older version and the auto-assigned ID of a brand new one.
+- **Database**: [Root initialization](../../internal/channel/manager.go) inserts ID `0` explicitly or migrates a legacy root in one transaction, including children, ACLs, groups and links. A slot belonging to another instance (including a tombstone) stops startup instead of overwriting history.
+- **Wire protocol**: Native creation omits `channel_id`; updates and snapshots addressing root send explicit `channel_id=0`. Root snapshots omit `parent`; an explicit `parent=0` in an update means move to root. Metadata deltas distinguish absent values from an empty description, position `0`, or an unlimited user count of `0`.
 - **Ancestor walks**: root reports `parent_id = 0`, and so does every direct child of root, so a walk up the tree must terminate on the *node* (`id == 0`) and not on the parent value. Terminating on the parent value drops root from the chain, which silently disables root's ACLs for every other channel.
 - **Handlers**: ACL, VoiceTarget, and PermissionQuery treat `channel_id` 0 as the root channel (never map 0 to another channel). Users can be in channel 0; voice targets can include root and its linked channels.
 
@@ -40,30 +37,15 @@ Membership is deliberately not part of the channel: users belong to `user.Manage
 
 ## Tree Operations
 
-### Channel Creation
+### Channel Creation and Removal
 
-1. Validate permissions (`MakeChannel` or `MakeTempChannel` on the parent).
-2. Assign a unique channel ID.
-3. Insert into parent's `Children` map.
-4. Broadcast `ChannelState` to all clients.
-5. Persist to database (unless temporary).
+[Core mutation handling](../../internal/mumble/channel_mutation.go) serializes changes with movement, connection cleanup and initial channel snapshots. Creation checks the parent, sibling names, count and depth; native clients also need `MakeChannel` or `MakeTempChannel`. Permanent mutations commit to SQLite before publishing. Temporary channels live only in Core memory; the allocator still reserves the ID durably. A stable, authenticated native creator moves into the new node and holds runtime `Write|Traverse` there, not on root or other channels. REST cannot create temporary channels or convert existing channel types.
 
-### Channel Removal
+Explicit removal rejects root and channels with children. After a successful removal, users move to the old parent and listeners and reciprocal links are removed before `ChannelRemove` is sent. Moves and disconnects check the old temporary channel for emptiness after changing membership; listeners are not occupants. Automatic removal emits the same ordered event sequence. Temporary nodes, their owner grants and links to them never return after a Core restart. If a legacy permanent descendant relies on a persisted temporary ancestor, startup refuses to change ACL inheritance implicitly; back up and move that descendant offline before retrying.
 
-1. Validate permissions (`Write` on the channel).
-2. Move all users to the parent channel.
-3. Recursively remove child channels.
-4. Remove all links referencing this channel.
-5. Broadcast `ChannelRemove` to all clients.
-6. Delete from database.
+### Moving Channels
 
-### Moving Users
-
-1. Validate permissions (`Enter` on the destination, `Move` if moving others).
-2. Update the user's channel in `user.Manager`.
-3. Invalidate the ACL cache — `@in`/`@out` group membership depends on where the user is.
-4. Broadcast `UserState` with updated channel ID.
-5. Clean up empty temporary channels.
+Native updates with a different parent require source `Write` and destination `MakeChannel` or `MakeTempChannel`, as appropriate. Core rejects root moves, cycles, temporary parents, duplicate sibling names and moves that exceed the depth limit anywhere in the subtree. Metadata and links in the same update commit with the move; REST exposes no move field.
 
 ### Channel Linking
 
@@ -89,7 +71,7 @@ Several operations require tree traversal:
 - **ACL evaluation** — `AncestorChain` returns the chain target-first, root-last; the evaluator then accumulates entries in the opposite order so the closest channel wins.
 - **Tree-wide text messages** — Broadcast to a channel and all descendants.
 - **State synchronization** — Send channels depth-first during client sync. `GetTree` walks from root so a parent is always announced before its children, which clients depend on: Mumla's protocol library resolves a `ChannelState`'s parent as it arrives and dereferences it without a null check (`humla ModelHandler.messageChannelState`), so an out-of-order announcement, or a root that claims `parent = 0`, drops the connection mid-sync.
-- **Temporary channel cleanup** — Walk up from an empty temporary channel, removing empty ancestors.
+- **Temporary channel cleanup** — Recheck the old channel after membership changes; temporary parents are forbidden.
 
 ## Constraints
 

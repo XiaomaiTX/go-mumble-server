@@ -27,7 +27,7 @@ source_of_truth:
 
 1. [main.go](../../cmd/go-mumble-server/main.go) 解析参数。[配置加载器](../../internal/config/config.go)先设默认值，再读取 `-config` 显式指定的 TOML，随后应用受支持的 `MUMBLE_*` 环境变量。已通过加载阶段校验的模式可再用 `-mode` 覆盖；`-frontend-embed` 控制是否尝试加载嵌入的 SPA。缺少前端资源不会阻止服务启动。
 2. [app.Build](../../internal/app/app.go) 先按最终模式校验必要依赖，再选择运行图。`standalone` / `core` 打开 SQLite 并迁移模型，进入 [Server.Prepare](../../internal/server/server.go)；`edge` 直接走[接入侧装配](../../internal/app/edge.go)，不读取数据库。
-3. `Server.Prepare` 确保 `meta_config` 的 ID `1` 存在，然后读取数据库中的 meta 配置和虚拟服务器 `1` 的配置，合成运行配置，补齐默认虚拟服务器和 per-server 配置行。已落库的网络/JWT 和服务设置以数据库合成结果为准。注意：缺少 `server_config` 行时，[加载函数](../../internal/config/dbconfig.go)先返回 `DefaultServerConfig()`；随后按已合成的值建行，不应假定 TOML `[server]` 会直接覆盖这些设置。
+3. `Server.Prepare` 先验证或迁移协议根频道 `0`（异常归属时停止启动），再确认 `meta_config` 的 ID `1` 存在，然后读取数据库中的 meta 配置和虚拟服务器 `1` 的配置，合成运行配置，补齐默认虚拟服务器和 per-server 配置行。已落库的网络/JWT 和服务设置以数据库合成结果为准。注意：缺少 `server_config` 行时，[加载函数](../../internal/config/dbconfig.go)先返回 `DefaultServerConfig()`；随后按已合成的值建行，不应假定 TOML `[server]` 会直接覆盖这些设置。
 4. 本地运行图构建权威 Core 和本地 Edge；配置了成对的 Mumble TLS 文件则走文件路径，否则从数据库获取或生成虚拟服务器证书。`Prepare` 绑定 Mumble TCP/TLS 与 UDP，再接线 HTTP 管理平面。`edge` 也在装配时绑定客户端端口，但客户端证书走[文件加载或自签名生成](../../internal/transport/tls.go)，不使用数据库。服务循环由 `Run` 启动。
 
 ### 模式与监听

@@ -30,6 +30,14 @@ Legacy 与 Protobuf Audio 的服务端实现已完成并接入 UDP、TCP `UDPTun
 
 本次文档收尾不重复执行测试；上述结果来自本次实现过程中的已完成验证。
 
+### Core/Edge 自动回归（非真实客户端验收）
+
+验证基线：`cea229c` 加本轮工作区变更（未提交）；Go 1.25.9、Linux arm64、CGO。仓库 `make check` 以及应用层音频集成的重复竞态测试均通过。
+
+- [自动协议对端](../../../internal/app/distributed_integration_test.go)在 standalone、Core 本地接入、Core + 双远端 Edge 上通过回环 TCP/TLS 与加密 UDP，模拟 1.4.x/1.5.915 握手并校验 `VersionV1`、`VersionV2`，不启动桌面或移动客户端。
+- 覆盖 Legacy / Protobuf 混连、服务器列表探测、已认证 Ping、跨 Edge 双向 UDP、混合加密强制隧道及恢复、重连/地址重绑、终止帧、位置音频、监听音量和权限裁剪。能力协商另含旧 Core / 旧 Edge 的自动兼容用例。证据仅为自动测试结果，不保存凭据或 Opus 原始内容。
+- 历史真实客户端清单不代勾。#22/#23 的官方互操作证据仍缺，不因本轮自动验证而关闭。
+
 ## 本机客户端验收方式
 
 构建并启动本机验收实例：

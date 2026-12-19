@@ -38,4 +38,4 @@ go-mumble-server 是用 Go 实现的 Mumble 语音服务器，带 REST 管理 AP
 
 - Core 是会话与业务授权的权威；Edge 不拥有频道或 ACL，不会在 Core 不可用时自行认证。
 - 公开协议库 `pkg/mumble` 不依赖服务器业务实现；[协议编码](protocol-encoding.md)和[数据与契约](data-and-contracts.md)分别说明 wire 编码与跨边界的数据约束。
-- 当前实时 Mumble 服务固定使用虚拟服务器 ID `1`；数据库和 REST 中存在其它虚拟服务器记录，不代表进程会为其启动 Mumble 实例。
+- 实时 Mumble 服务和 REST 只提供逻辑服务器 ID `1`；数据库中的历史实例记录保留但不对外提供，也不会启动额外实例。

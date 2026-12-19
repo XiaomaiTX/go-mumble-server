@@ -50,7 +50,7 @@ Alongside compatibility with standard Mumble clients and common Murmur functiona
 - **Text messaging** — Private, channel, and tree-wide messages with HTML support
 - **Whisper / voice targets** — Directed audio to specific users, channels (including root), or groups
 - **User management** — Certificate-based identity, registration, and server passwords
-- **Virtual server records** — The management API stores virtual server records; the live Mumble runtime uses server ID `1`. See the [architecture overview](docs/architecture/overview.md).
+- **Single logical server** — The runtime and management API serve only ID `1`; adding Edges does not create additional servers. See the [architecture overview](docs/architecture/overview.md).
 - **Negotiated security tiers** — Legacy (OCB2-AES128, default), Secure (AES-256-GCM), or Lite (cleartext UDP for constrained devices); per-client negotiation via TLS. Mixed-mode channels force TCP tunnel relay.
 - **Password security** — Argon2id password hashes for registered users, bcrypt for API users
 - **REST API** — Server management, monitoring, and integration with Swagger UI at `/docs`
