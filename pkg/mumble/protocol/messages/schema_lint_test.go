@@ -172,7 +172,11 @@ func mustParseSchema(t testing.TB) map[string]*protoMessage {
 // goTypeToProtoMessage overrides the proto message name for Go types whose
 // name doesn't match the (possibly nested) proto message name directly.
 var goTypeToProtoMessage = map[string]string{
+	"UserListUser":      "User",   // Mumble.proto: UserList.User
 	"VoiceTargetTarget": "Target", // Mumble.proto: VoiceTarget.Target
+	"UserStatsCounters": "Stats",  // Mumble.proto: UserStats.Stats
+	"ACLGroup":          "ChanGroup",
+	"ACLEntry":          "ChanACL",
 }
 
 // schemaFieldMap declares, per Go type, how each exported struct field maps
@@ -209,6 +213,7 @@ var schemaFieldMap = map[string]map[string]string{
 		"UDPPingVar": "udp_ping_var",
 		"TCPPingAvg": "tcp_ping_avg",
 		"TCPPingVar": "tcp_ping_var",
+		"SetFields":  "", // synthetic presence bits
 	},
 	"Reject": {
 		"Type":   "type",
@@ -240,6 +245,8 @@ var schemaFieldMap = map[string]map[string]string{
 		"HasEnterRestricted": "", // synthetic: proto2 presence flag for is_enter_restricted
 		"CanEnter":           "can_enter",
 		"HasCanEnter":        "", // synthetic: proto2 presence flag for can_enter
+		"SetFields":          "", // synthetic: proto2 metadata presence bitmask
+		"OmitChannelID":      "", // synthetic: distinguishes absent channel_id from root ID 0
 	},
 	"UserRemove": {
 		"Session": "session",
@@ -306,9 +313,39 @@ var schemaFieldMap = map[string]map[string]string{
 		"Name":       "name",
 	},
 	"ACL": {
-		"ChannelID":   "channel_id",
-		"InheritACLs": "inherit_acls",
-		"Query":       "query",
+		"ChannelID":      "channel_id",
+		"InheritACLs":    "inherit_acls",
+		"HasInheritACLs": "",
+		"Groups":         "groups",
+		"ACLs":           "acls",
+		"Query":          "query",
+		"HasQuery":       "",
+	},
+	"ACLGroup": {
+		"Name":             "name",
+		"Inherited":        "inherited",
+		"HasInherited":     "",
+		"Inherit":          "inherit",
+		"HasInherit":       "",
+		"Inheritable":      "inheritable",
+		"HasInheritable":   "",
+		"Add":              "add",
+		"Remove":           "remove",
+		"InheritedMembers": "inherited_members",
+	},
+	"ACLEntry": {
+		"ApplyHere":    "apply_here",
+		"HasApplyHere": "",
+		"ApplySubs":    "apply_subs",
+		"HasApplySubs": "",
+		"Inherited":    "inherited",
+		"HasInherited": "",
+		"UserID":       "user_id",
+		"Group":        "group",
+		"Grant":        "grant",
+		"HasGrant":     "",
+		"Deny":         "deny",
+		"HasDeny":      "",
 	},
 	"QueryUsers": {
 		"IDs":   "ids",
@@ -330,7 +367,19 @@ var schemaFieldMap = map[string]map[string]string{
 		"ChannelID": "channel_id",
 		"Action":    "action",
 	},
-	"UserList": {},
+	"UserList": {
+		"Users": "users",
+	},
+	"UserListUser": {
+		"UserID":         "user_id",
+		"HasUserID":      "",
+		"Name":           "name",
+		"HasName":        "",
+		"LastSeen":       "last_seen",
+		"HasLastSeen":    "",
+		"LastChannel":    "last_channel",
+		"HasLastChannel": "",
+	},
 	"VoiceTarget": {
 		"ID":      "id",
 		"Targets": "targets",
@@ -355,7 +404,32 @@ var schemaFieldMap = map[string]map[string]string{
 		"Opus":        "opus",
 	},
 	"UserStats": {
-		"Session": "session",
+		"Session":           "session",
+		"StatsOnly":         "stats_only",
+		"FromClient":        "from_client",
+		"FromServer":        "from_server",
+		"UDPPackets":        "udp_packets",
+		"TCPPackets":        "tcp_packets",
+		"UDPPingAvg":        "udp_ping_avg",
+		"UDPPingVar":        "udp_ping_var",
+		"TCPPingAvg":        "tcp_ping_avg",
+		"TCPPingVar":        "tcp_ping_var",
+		"Version":           "version",
+		"CeltVersions":      "celt_versions",
+		"Address":           "address",
+		"Bandwidth":         "bandwidth",
+		"OnlineSecs":        "onlinesecs",
+		"IdleSecs":          "idlesecs",
+		"StrongCertificate": "strong_certificate",
+		"Opus":              "opus",
+		"SetFields":         "", // synthetic presence bits
+	},
+	"UserStatsCounters": {
+		"Good":      "good",
+		"Late":      "late",
+		"Lost":      "lost",
+		"Resync":    "resync",
+		"SetFields": "", // synthetic presence bits
 	},
 	"RequestBlob": {
 		"SessionTexture":     "session_texture",
@@ -393,15 +467,7 @@ var schemaFieldMap = map[string]map[string]string{
 // schemaFieldMap or this list.
 var unimplementedFields = map[string][]string{
 	"UserRemove": {"ban_certificate", "ban_ip"},
-	"ACL":        {"groups", "acls"}, // ACL group/entry editing via this message is not implemented
-	"UserList":   {"users"},          // registered-user listing via this message is not implemented
-	"UserStats": {
-		"stats_only", "certificates", "from_client", "from_server",
-		"udp_packets", "tcp_packets", "udp_ping_avg", "udp_ping_var",
-		"tcp_ping_avg", "tcp_ping_var", "version", "celt_versions",
-		"address", "bandwidth", "onlinesecs", "idlesecs",
-		"strong_certificate", "opus", "rolling_stats",
-	},
+	"UserStats":  {"certificates", "rolling_stats"}, // DER excluded for privacy; rolling_stats is newer than 1.5.915.
 }
 
 // unimplementedMessages lists proto messages with no corresponding Go type
@@ -409,10 +475,6 @@ var unimplementedFields = map[string][]string{
 // deliberately unstructured (see messages.go).
 var unimplementedMessages = map[string]bool{
 	"UDPTunnel":    true,
-	"ChanGroup":    true, // nested in ACL
-	"ChanACL":      true, // nested in ACL
-	"User":         true, // nested in UserList
-	"Stats":        true, // nested in UserStats
 	"RollingStats": true, // nested in UserStats
 }
 
@@ -456,16 +518,20 @@ var goTypesUnderTest = map[string]reflect.Type{
 	"TextMessage":            reflect.TypeOf(TextMessage{}),
 	"PermissionDenied":       reflect.TypeOf(PermissionDenied{}),
 	"ACL":                    reflect.TypeOf(ACL{}),
+	"ACLGroup":               reflect.TypeOf(ACLGroup{}),
+	"ACLEntry":               reflect.TypeOf(ACLEntry{}),
 	"QueryUsers":             reflect.TypeOf(QueryUsers{}),
 	"CryptSetup":             reflect.TypeOf(CryptSetup{}),
 	"ContextActionModify":    reflect.TypeOf(ContextActionModify{}),
 	"ContextAction":          reflect.TypeOf(ContextAction{}),
 	"UserList":               reflect.TypeOf(UserList{}),
+	"UserListUser":           reflect.TypeOf(UserListUser{}),
 	"VoiceTarget":            reflect.TypeOf(VoiceTarget{}),
 	"VoiceTargetTarget":      reflect.TypeOf(VoiceTargetTarget{}),
 	"PermissionQuery":        reflect.TypeOf(PermissionQuery{}),
 	"CodecVersion":           reflect.TypeOf(CodecVersion{}),
 	"UserStats":              reflect.TypeOf(UserStats{}),
+	"UserStatsCounters":      reflect.TypeOf(UserStatsCounters{}),
 	"RequestBlob":            reflect.TypeOf(RequestBlob{}),
 	"ServerConfig":           reflect.TypeOf(ServerConfig{}),
 	"SuggestConfig":          reflect.TypeOf(SuggestConfig{}),
@@ -622,7 +688,8 @@ var fixtures = map[string]Message{
 	"PermissionDenied": &PermissionDenied{
 		Permission: 1, ChannelID: 2, Session: 3, Reason: "r", Type: DenyPermission, Name: "n",
 	},
-	"ACL": &ACL{ChannelID: 1, InheritACLs: false, Query: true},
+	"ACL": &ACL{ChannelID: 1, HasInheritACLs: true, Query: true,
+		Groups: []ACLGroup{{Name: "test"}}, ACLs: []ACLEntry{{Grant: 1}}},
 	"QueryUsers": &QueryUsers{
 		IDs: []uint32{1}, Names: []string{"n"},
 	},
@@ -631,13 +698,20 @@ var fixtures = map[string]Message{
 		Action: "a", Text: "t", Context: 1, Operation: 1,
 	},
 	"ContextAction": &ContextAction{Session: 1, ChannelID: 2, Action: "a"},
-	"UserList":      &UserList{},
+	"UserList":      &UserList{Users: []UserListUser{{UserID: 7, Name: "n", LastSeen: "s", LastChannel: 4}}},
 	"VoiceTarget": &VoiceTarget{
 		ID: 1, Targets: []VoiceTargetTarget{{Session: []uint32{5}, ChannelID: 2, Group: "g", Links: true, Children: true}},
 	},
 	"PermissionQuery": &PermissionQuery{ChannelID: 1, Permissions: 2, Flush: true},
 	"CodecVersion":    &CodecVersion{Alpha: 1, Beta: 2, PreferAlpha: true, Opus: true},
-	"UserStats":       &UserStats{Session: 1},
+	"UserStats": &UserStats{
+		Session: 1, StatsOnly: true,
+		FromClient: &UserStatsCounters{Good: 1, Late: 2, Lost: 3, Resync: 4},
+		FromServer: &UserStatsCounters{Good: 5, Late: 6, Lost: 7, Resync: 8},
+		UDPPackets: 2, TCPPackets: 3, UDPPingAvg: 1, UDPPingVar: 2, TCPPingAvg: 3, TCPPingVar: 4,
+		Version: &Version{VersionV2: 5}, CeltVersions: []int32{-1}, Address: []byte{1},
+		Bandwidth: 2, OnlineSecs: 3, IdleSecs: 4, StrongCertificate: true, Opus: true,
+	},
 	"RequestBlob": &RequestBlob{
 		SessionTexture: []uint32{1}, SessionComment: []uint32{2}, ChannelDescription: []uint32{3},
 	},
@@ -679,7 +753,7 @@ func TestSchemaLint_WireProbe(t *testing.T) {
 	// Every top-level type must have a fixture; keeps the probe exhaustive
 	// as new message types are added.
 	for goName, goType := range goTypesUnderTest {
-		if _, isNestedOnly := map[string]bool{"VolumeAdjustment": true, "BanEntry": true, "VoiceTargetTarget": true}[goName]; isNestedOnly {
+		if _, isNestedOnly := map[string]bool{"VolumeAdjustment": true, "BanEntry": true, "VoiceTargetTarget": true, "UserListUser": true, "ACLGroup": true, "ACLEntry": true, "UserStatsCounters": true}[goName]; isNestedOnly {
 			continue
 		}
 		if _, ok := fixtures[goName]; !ok {

@@ -245,69 +245,6 @@ func (m *ServerConfig) Unmarshal(data []byte) error {
 // Full implementation can be added as needed. For now we provide minimal stubs
 // so the protocol layer compiles.
 
-// ACL (type 13) - minimal for handlers to receive.
-type ACL struct {
-	ChannelID   uint32
-	InheritACLs bool
-	Query       bool
-}
-
-func (m *ACL) Marshal() ([]byte, error) {
-	var b []byte
-	b = wire.AppendTag(b, 1, wire.WireVarint)
-	b = wire.AppendVarint(b, uint64(m.ChannelID))
-	if !m.InheritACLs {
-		b = wire.AppendTag(b, 2, wire.WireVarint)
-		b = wire.AppendVarint(b, 0)
-	}
-	if m.Query {
-		b = wire.AppendTag(b, 5, wire.WireVarint)
-		b = wire.AppendVarint(b, 1)
-	}
-	return b, nil
-}
-
-func (m *ACL) Unmarshal(data []byte) error {
-	b := data
-	for len(b) > 0 {
-		fn, wt, n, err := wire.ReadTag(b)
-		if err != nil {
-			return err
-		}
-		b = b[n:]
-		switch fn {
-		case 1:
-			v, n, err := wire.ReadVarint(b)
-			if err != nil {
-				return err
-			}
-			b = b[n:]
-			m.ChannelID = uint32(v)
-		case 2:
-			v, n, err := wire.ReadVarint(b)
-			if err != nil {
-				return err
-			}
-			b = b[n:]
-			m.InheritACLs = v != 0
-		case 5:
-			v, n, err := wire.ReadVarint(b)
-			if err != nil {
-				return err
-			}
-			b = b[n:]
-			m.Query = v != 0
-		default:
-			skip, err := wire.SkipField(b, wt)
-			if err != nil {
-				return err
-			}
-			b = b[skip:]
-		}
-	}
-	return nil
-}
-
 // VoiceTarget (type 19).
 type VoiceTarget struct {
 	ID      uint32
@@ -782,53 +719,6 @@ func (m *PluginDataTransmission) Unmarshal(data []byte) error {
 			}
 			b = b[n:]
 			m.DataID = string(s)
-		default:
-			skip, err := wire.SkipField(b, wt)
-			if err != nil {
-				return err
-			}
-			b = b[skip:]
-		}
-	}
-	return nil
-}
-
-// UserList (type 18) - minimal stub.
-type UserList struct{}
-
-func (m *UserList) Marshal() ([]byte, error) { return nil, nil }
-func (m *UserList) Unmarshal([]byte) error   { return nil }
-
-// UserStats (type 22) - minimal stub.
-type UserStats struct {
-	Session uint32
-}
-
-func (m *UserStats) Marshal() ([]byte, error) {
-	var b []byte
-	if m.Session != 0 {
-		b = wire.AppendTag(b, 1, wire.WireVarint)
-		b = wire.AppendVarint(b, uint64(m.Session))
-	}
-	return b, nil
-}
-
-func (m *UserStats) Unmarshal(data []byte) error {
-	b := data
-	for len(b) > 0 {
-		fn, wt, n, err := wire.ReadTag(b)
-		if err != nil {
-			return err
-		}
-		b = b[n:]
-		switch fn {
-		case 1:
-			v, n, err := wire.ReadVarint(b)
-			if err != nil {
-				return err
-			}
-			b = b[n:]
-			m.Session = uint32(v)
 		default:
 			skip, err := wire.SkipField(b, wt)
 			if err != nil {

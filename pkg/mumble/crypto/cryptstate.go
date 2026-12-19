@@ -51,6 +51,7 @@ type CryptState struct {
 	encNonce    [16]byte
 	decNonce    [16]byte
 	decHistory  [decryptHistory]byte
+	decSeen     [decryptHistory]bool // zero is a valid second nonce byte
 
 	// Secure (AES-256-GCM)
 	secureAEAD cipher.AEAD
@@ -131,6 +132,7 @@ func (c *CryptState) SetKey(key, encNonce, decNonce []byte) error {
 		c.legacyBlock = block
 		copy(c.encNonce[:], encNonce)
 		copy(c.decNonce[:], decNonce)
+		clear(c.decSeen[:])
 		return nil
 	}
 	if len(key) != secureKeySize {
@@ -288,7 +290,7 @@ func (c *CryptState) decryptLegacy(dst, src []byte) error {
 	}
 
 	// Replay check: have we seen this (ivByte, second byte) before?
-	if c.decHistory[ivByte] == c.decNonce[1] {
+	if c.decSeen[ivByte] && c.decHistory[ivByte] == c.decNonce[1] {
 		c.decNonce = saveNonce
 		return ErrReplayDetected
 	}
@@ -298,7 +300,7 @@ func (c *CryptState) decryptLegacy(dst, src []byte) error {
 		c.decNonce = saveNonce
 		return ErrDecryptFailed
 	}
-	c.decHistory[ivByte] = c.decNonce[1]
+	c.decHistory[ivByte], c.decSeen[ivByte] = c.decNonce[1], true
 	if restore {
 		c.decNonce = saveNonce
 	}
