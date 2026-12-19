@@ -267,6 +267,15 @@ func (m *Manager) ChannelID(sessionID uint32) (uint32, bool) {
 // copy of the resulting state, so callers can broadcast it without racing further
 // edits of the live record.
 func (m *Manager) UpdateUser(sessionID uint32, fn func(*mumble.User)) (mumble.User, bool) {
+	return m.updateUser(cluster.SessionRef{SessionID: sessionID}, false, fn)
+}
+
+// UpdateUserRef refuses to change a successor that reuses this session ID.
+func (m *Manager) UpdateUserRef(ref cluster.SessionRef, fn func(*mumble.User)) (mumble.User, bool) {
+	return m.updateUser(ref, true, fn)
+}
+
+func (m *Manager) updateUser(ref cluster.SessionRef, exact bool, fn func(*mumble.User)) (mumble.User, bool) {
 	m.mu.Lock()
 	var changed *mumble.User
 	listeners := append([]func(mumble.User, bool){}, m.authorizationListeners...)
@@ -278,8 +287,8 @@ func (m *Manager) UpdateUser(sessionID uint32, fn func(*mumble.User)) (mumble.Us
 			}
 		}
 	}()
-	u := m.bySession[sessionID]
-	if u == nil {
+	u := m.bySession[ref.SessionID]
+	if u == nil || (exact && u.SessionGeneration != ref.Generation) {
 		return mumble.User{}, false
 	}
 	before := cloneUser(u)

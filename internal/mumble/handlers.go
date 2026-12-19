@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"github.com/dchote/go-mumble-server/internal/cluster"
 	"github.com/dchote/go-mumble-server/internal/config"
 	"github.com/dchote/go-mumble-server/internal/connection"
+	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/edge"
 	"github.com/dchote/go-mumble-server/internal/identity"
 	"github.com/dchote/go-mumble-server/internal/user"
@@ -52,10 +54,12 @@ type Server struct {
 	// userStateRateLimiter throttles self-targeted UserState, which murmur also
 	// rate-limits because each accepted message fans out to every client.
 	userStateRateLimiter sync.Map // session -> *rateWindow
+	userStats            userStatsStore
 	// listeners tracks Mumble 1.4+ channel-listening state; zero value is usable.
 	listeners       listenerManager
 	channelCryptoMu sync.RWMutex
 	channelCrypto   map[uint32]string // channelID -> "legacy"|"lite"|"secure"|"mixed"|""
+	audioPolicy     audioPolicyState
 	router          *audio.Router
 	registry        *cluster.Registry
 	control         *cluster.ControlTransport
@@ -64,11 +68,17 @@ type Server struct {
 	voiceDebug      atomic.Bool
 	// Content policy, held separately from cfg so REST edits take effect without a
 	// restart and without racing the handler goroutines that read them.
-	allowRecording atomic.Bool
-	maxTextBytes   atomic.Int64
-	maxImageBytes  atomic.Int64
-	authority      identity.Authority
-	authorityErr   error
+	allowRecording     atomic.Bool
+	maxTextBytes       atomic.Int64
+	maxImageBytes      atomic.Int64
+	authority          identity.Authority
+	authorityErr       error
+	registeredUsers    *database.RegisteredUserStore
+	registrationMu     sync.Mutex                         // admission and local registered-account mutations
+	channelTxn         sync.Mutex                         // channel topology, membership and their control events
+	nativeACLRevisions map[nativeACLKey]nativeACLRevision // guarded by channelTxn
+	aclStorageErr      error
+	kicking            sync.Map // SessionRef -> struct{}; one final writer per generation
 }
 
 // rateWindow is a fixed one-second window counter guarding a per-session message
@@ -104,8 +114,10 @@ func (s *Server) HandleUDP(addr net.Addr, data []byte) {
 	// Unencrypted server-list probes are answered before any crypt handling, like
 	// Murmur's Server::udpActivated. Senders here have no session, so falling
 	// through to the trial-decrypt path would only log noise and drop the probe.
-	if reply := edge.PlainPingReply(data, s.users.Count(), s.cfg.MaxUsers, s.cfg.MaxBandwidth); reply != nil {
-		s.udpConn.WriteTo(reply, addr)
+	if reply, handled := edge.ServerListPingReply(data, s.audioProbeInfo); handled {
+		if reply != nil {
+			_, _ = s.udpConn.WriteTo(reply, addr)
+		}
 		return
 	}
 	voiceDebug := s.voiceDebug.Load()
@@ -233,24 +245,15 @@ func (s *Server) HandleUDP(addr net.Addr, data []byte) {
 	// but suppress the echo if the sender's channel has mixed crypto modes
 	// (this forces the client to fall back to TCP tunnel).
 	if isPing {
-		timestamp, extended, err := mumbleaudio.DecodePing(mode, plain)
-		if err != nil {
-			return
-		}
-		if mode == mumbleaudio.WireProtobuf {
-			if extended {
-				plain = edge.ProtobufPingReply(plain[1:], s.users.Count(), s.cfg.MaxUsers, s.cfg.MaxBandwidth)
-			} else {
-				plain = edge.AppendProtoVarintField([]byte{1}, 1, timestamp)
-			}
-		}
-		cid, ok := s.users.ChannelID(senderSession)
-		mixed := ok && s.channelHasMixedCrypto(cid)
-		if mixed {
+		if s.shouldForceAudioTunnel(senderRef) {
 			if voiceDebug {
 				slog.Info("[VOICE-DEBUG] HandleUDP: ping suppress (mixed_crypto channel)",
-					"session", senderSession, "channel", cid)
+					"session", senderSession)
 			}
+			return
+		}
+		plain = edge.AuthenticatedPingReply(mode, plain, s.audioProbeInfo)
+		if plain == nil {
 			return
 		}
 		enc := make([]byte, len(plain)+senderCrypt.Overhead())
@@ -270,7 +273,8 @@ func (s *Server) HandleUDP(addr net.Addr, data []byte) {
 	if err != nil {
 		return
 	}
-	_ = s.router.RouteRef(cluster.SessionRef{SessionID: senderSession, Generation: senderConn.SessionGeneration()}, frame)
+	senderConn.RecordUserStatsVoice(len(plain))
+	_ = s.router.RouteRef(senderRef, frame)
 }
 
 // Audio 双格式实现已接入，控制通道默认宣告 1.5.0。
@@ -300,10 +304,7 @@ func (s *Server) SendVoice(sender cluster.SessionRef, frame mumbleaudio.Frame, r
 			target, targetOK := s.users.Snapshot(recipient.SessionID)
 			hasPosition = speakerOK && targetOK && bytes.Equal(speaker.PluginContext, target.PluginContext)
 		}
-		forceTunnel := false
-		if target, ok := s.users.Snapshot(recipient.SessionID); ok {
-			forceTunnel = s.channelHasMixedCrypto(target.ChannelID)
-		}
+		forceTunnel := s.shouldForceAudioTunnel(ref)
 		batch.Recipients = append(batch.Recipients, cluster.VoiceRecipient{Session: ref, Context: d.Context, Volume: d.VolumeAdjustment, HasPosition: hasPosition, ForceTunnel: forceTunnel})
 	}
 	s.dispatcher.DispatchVoice(context.Background(), batch)
@@ -339,9 +340,8 @@ func (s *Server) sendAudioTo(sessionID uint32, c *connection.Conn, recipientAddr
 	// Try UDP first if recipient has a known UDP address,
 	// but force TCP tunnel when the channel has mixed crypto modes.
 	if recipientAddr != nil && c.Crypt != nil && s.udpConn != nil {
-		cid, uOk := s.users.ChannelID(sessionID)
-		mixed := uOk && s.channelHasMixedCrypto(cid)
-		if !uOk || !mixed {
+		ref := cluster.SessionRef{SessionID: sessionID, Generation: c.SessionGeneration()}
+		if !s.shouldForceAudioTunnel(ref) {
 			addr := recipientAddr.(net.Addr)
 			overhead := c.Crypt.Overhead()
 			enc := make([]byte, len(packet)+overhead)
@@ -360,7 +360,7 @@ func (s *Server) sendAudioTo(sessionID uint32, c *connection.Conn, recipientAddr
 			}
 		} else if voiceDebug {
 			slog.Info("[VOICE-DEBUG] SendAudio skipping UDP (mixed_crypto)",
-				"recipient", sessionID, "mixed", mixed)
+				"recipient", sessionID)
 		}
 	} else if voiceDebug {
 		slog.Info("[VOICE-DEBUG] SendAudio no UDP path",
@@ -414,36 +414,11 @@ func (s *Server) audioFilterRecipient(senderSessionID, recipientSessionID uint32
 	return !vs.Deaf && !vs.SelfDeaf
 }
 
-// UpdateChannelCrypto recomputes the aggregate crypto mode string for a channel.
-// Must be called whenever the channel's user set changes (join, leave, move, disconnect).
-func (s *Server) UpdateChannelCrypto(channelID uint32) {
-	users := s.users.SnapshotByChannel(channelID)
-	modes := make(map[string]bool)
-	for _, u := range users {
-		if u.CryptoMode != "" {
-			modes[u.CryptoMode] = true
-		}
-	}
-
-	var mode string
-	switch len(modes) {
-	case 0:
-		mode = ""
-	case 1:
-		for m := range modes {
-			mode = m
-		}
-	default:
-		mode = "mixed"
-	}
-
-	s.channelCryptoMu.Lock()
-	if mode == "" {
-		delete(s.channelCrypto, channelID)
-	} else {
-		s.channelCrypto[channelID] = mode
-	}
-	s.channelCryptoMu.Unlock()
+// UpdateChannelCrypto refreshes committed occupancy for audio, including root.
+// The policy is computed in one pass so both sides of a move and all connected
+// linked channels observe the same current decisions.
+func (s *Server) UpdateChannelCrypto(_ uint32) {
+	s.RefreshAudioPolicy()
 }
 
 // channelHasMixedCrypto returns true if the channel (or any of its linked channels)
@@ -490,21 +465,23 @@ func (s *Server) AllChannelCryptoModes() map[uint32]string {
 func NewServer(cfg *config.Config, db *gorm.DB, serverID uint, udpConn net.PacketConn) *Server {
 	users := user.NewManager(db, cfg.MaxUsers)
 	chans := channel.NewManager(db, serverID)
-	_ = acl.EnsureDefaultRootACLs(db, serverID)
+	aclStorageErr := acl.EnsureDefaultRootACLs(db, serverID)
 	registry := cluster.NewRegistry()
 	_ = registry.RegisterEdge(cluster.LocalEdgeID, 1)
 	s := &Server{
-		cfg:           cfg,
-		db:            db,
-		users:         users,
-		chans:         chans,
-		bans:          ban.NewManager(db, serverID),
-		acl:           acl.NewEvaluator(db, chans, users),
-		table:         protocol.NewHandlerTable(),
-		conns:         make(map[uint32]*connection.Conn),
-		channelCrypto: make(map[uint32]string),
-		udpConn:       udpConn,
-		registry:      registry,
+		cfg:             cfg,
+		db:              db,
+		users:           users,
+		chans:           chans,
+		bans:            ban.NewManager(db, serverID),
+		registeredUsers: database.NewRegisteredUserStore(db, serverID),
+		acl:             acl.NewEvaluator(db, chans, users),
+		aclStorageErr:   aclStorageErr,
+		table:           protocol.NewHandlerTable(),
+		conns:           make(map[uint32]*connection.Conn),
+		channelCrypto:   make(map[uint32]string),
+		udpConn:         udpConn,
+		registry:        registry,
 	}
 	s.dispatcher = cluster.NewDispatcher(registry)
 	s.dispatcher.RegisterVoiceTransport(cluster.LocalEdgeID, localVoiceTransport{s: s})
@@ -600,7 +577,7 @@ func (s *Server) registerHandlers() {
 	register(edge.OwnershipCore, protocol.MessageRequestBlob, s.peerAdapt(s.handleRequestBlob))
 	register(edge.OwnershipCore, protocol.MessageUserStats, s.peerAdapt(s.handleUserStats))
 	register(edge.OwnershipCore, protocol.MessageQueryUsers, s.peerAdapt(s.handleQueryUsers))
-	register(edge.OwnershipCore, protocol.MessageUserList, s.handleUserList)
+	register(edge.OwnershipCore, protocol.MessageUserList, s.peerAdapt(s.handleUserList))
 	register(edge.OwnershipCore, protocol.MessageContextActionModify, s.handleContextActionModify)
 	register(edge.OwnershipCore, protocol.MessageContextAction, s.handleContextAction)
 	register(edge.OwnershipCore, protocol.MessagePluginDataTransmission, s.handlePluginDataTransmission)
@@ -877,7 +854,7 @@ func (s *Server) BroadcastChannelState(ch *mumble.Channel) {
 		if !deliverableState(snap.State) {
 			continue
 		}
-		u, ok := s.users.Snapshot(snap.Ref.SessionID)
+		u, ok := s.users.SnapshotRef(snap.Ref)
 		if !ok {
 			continue
 		}
@@ -945,6 +922,7 @@ func (s *Server) UnregisterConn(ref cluster.SessionRef) bool {
 		// teardown is owned by SendThenClose, the read loop exit, or the
 		// caller's own cleanup.
 		s.control.Detach(ref)
+		s.clearUserStats(ref)
 		if a, ok := s.addrBySession.Load(ref); ok {
 			s.sessionByAddr.CompareAndDelete(a.(net.Addr).String(), ref)
 		}
@@ -958,9 +936,6 @@ func (s *Server) UnregisterConn(ref cluster.SessionRef) bool {
 		// Listener state dies with the session (no persistence); the UserRemove
 		// broadcast that follows already implies its listening list is gone.
 		s.listeners.RemoveAllFor(ref.SessionID)
-	})
-	s.chans.CleanEmptyTempChannels(func(cid uint32) bool {
-		return s.users.CountInChannel(cid) > 0
 	})
 	return announced
 }
@@ -977,28 +952,40 @@ func (s *Server) KickSession(sessionID uint32, reason string) bool {
 // KickSessionRef 只踢出指定 generation；关闭通知与该会话解绑串行化，
 // 用户删除仍在 Manager 锁内校验 generation。
 func (s *Server) KickSessionRef(ref cluster.SessionRef, reason string) bool {
-	u, ok := s.users.SnapshotRef(ref)
+	ur, ok := s.beginKick(ref, reason)
 	if !ok {
 		return false
 	}
-	channelID := u.ChannelID
-	ur := &messages.UserRemove{Session: ref.SessionID, Actor: 0, Reason: reason, Ban: false}
+	s.finishKick(ref, ur)
+	return true
+}
+
+func (s *Server) beginKick(ref cluster.SessionRef, reason string) (*messages.UserRemove, bool) {
+	if _, ok := s.users.SnapshotRef(ref); !ok {
+		return nil, false
+	}
+	if _, pending := s.kicking.LoadOrStore(ref, struct{}{}); pending {
+		return nil, false
+	}
+	ur := &messages.UserRemove{Session: ref.SessionID, Actor: 0, Reason: reason}
 	_, err := s.registry.BeginCloseAndNotify(ref, func(snap cluster.SessionSnapshot) {
-		if _, live := s.users.SnapshotRef(ref); live && snap.Announced {
+		if snap.Announced {
 			s.Broadcast(ref.SessionID, protocol.MessageUserRemove, ur)
 		}
 	})
 	if err != nil {
-		return false
+		s.kicking.Delete(ref)
+		return nil, false
 	}
+	return ur, true
+}
+
+func (s *Server) finishKick(ref cluster.SessionRef, ur *messages.UserRemove) {
+	defer s.kicking.Delete(ref)
 	s.sendThenClose(ref, protocol.MessageUserRemove, ur)
-	s.users.RemoveIfGeneration(ref.SessionID, ref.Generation)
-	s.UnregisterConn(ref)
-	if channelID != 0 {
-		s.UpdateChannelCrypto(channelID)
+	if u, ok := s.detachCoreSession(ref, false); ok {
+		slog.Info("User kicked", "session", ref.SessionID, "name", u.Name, "reason", ur.Reason)
 	}
-	slog.Info("User kicked", "session", ref.SessionID, "name", u.Name, "reason", reason)
-	return true
 }
 
 // MuteSession sets server mute state for a user. Routed through the same helper as
@@ -1098,18 +1085,13 @@ func (s *Server) BanAndKickSession(sessionID uint32, reason string) bool {
 	if updated := s.appendSessionBan(existing, u, reason); len(updated) != len(existing) {
 		_ = s.bans.Replace(updated)
 	}
-	channelID := u.ChannelID
 	ur := &messages.UserRemove{Session: sessionID, Actor: 0, Reason: reason, Ban: true}
 	ref := cluster.SessionRef{SessionID: sessionID, Generation: u.SessionGeneration}
 	if s.beginCloseAnnounced(sessionID, u.SessionGeneration) {
 		s.Broadcast(sessionID, protocol.MessageUserRemove, ur)
 	}
 	s.sendThenClose(ref, protocol.MessageUserRemove, ur)
-	s.users.RemoveIfGeneration(sessionID, u.SessionGeneration)
-	s.UnregisterConn(ref)
-	if channelID != 0 {
-		s.UpdateChannelCrypto(channelID)
-	}
+	s.detachCoreSession(ref, false)
 	slog.Info("User banned and kicked via REST", "session", sessionID, "name", u.Name, "reason", reason)
 	return true
 }
@@ -1155,6 +1137,9 @@ func (s *Server) handleVersion(msgType protocol.MessageType, payload []byte, ctx
 		slog.Debug("client version", "release", v.Release, "os", v.OS)
 		c.SetClientCryptoModes(v.CryptoModes)
 		c.SetClientVersion(clientVersionFull(v))
+		if c.State() != connection.StateActive {
+			c.SetUserStatsVersion(v.Release, v.OS, v.OSVersion)
+		}
 		c.NegotiateAudioWireMode(s.ProtocolVersionV2())
 		if s.voiceDebug.Load() {
 			slog.Info("audio negotiation", "client_version", c.ClientVersion(), "wire_mode", c.AudioWireMode())
@@ -1235,7 +1220,6 @@ func (s *Server) handleAuthenticate(msgType protocol.MessageType, payload []byte
 	}
 	u := mumble.User{
 		UserID:                  resolved.UserID,
-		ChannelID:               s.joinChannelFor(resolved.UserID),
 		Name:                    resolved.Name,
 		AccessTokens:            sanitizedClientTokens(authMsg.Tokens),
 		ExternalGroups:          append([]string(nil), resolved.Groups...),
@@ -1258,22 +1242,17 @@ func (s *Server) handleAuthenticate(msgType protocol.MessageType, payload []byte
 	}
 	u.CertHash = certHash
 	u.CertificateVerified = c.CertificateVerified()
-	stored, ok := s.users.Add(u)
-	if !ok {
+	stored, ref, err := s.admitUser(context.Background(), u, cluster.LocalEdgeID, func(stored mumble.User, ref cluster.SessionRef) error {
+		c.SetSessionID(ref.SessionID)
+		c.SetSessionGeneration(ref.Generation)
+		c.SetUserName(stored.Name)
+		c.SetUserStatsCodecs(authMsg.Opus, authMsg.CeltVersions)
+		return s.control.BeginSync(ref, controlSink{conn: c}, controlDeferredLimit)
+	})
+	if errors.Is(err, errSessionCapacity) {
 		return s.sendReject(c, messages.RejectServerFull, "Server full")
 	}
-	c.SetSessionID(stored.SessionID)
-	c.SetSessionGeneration(stored.SessionGeneration)
-	c.SetUserName(stored.Name)
-	ref := cluster.SessionRef{SessionID: stored.SessionID, Generation: stored.SessionGeneration}
-	if err := s.registry.Bind(ref, cluster.LocalEdgeID); err != nil {
-		s.users.RemoveIfGeneration(stored.SessionID, stored.SessionGeneration)
-		return s.sendReject(c, messages.RejectAuthenticatorFail, "Session setup failed")
-	}
-	if err := s.control.BeginSync(ref, controlSink{conn: c}, controlDeferredLimit); err != nil {
-		_, _ = s.registry.BeginClose(ref)
-		_ = s.registry.Unbind(ref)
-		s.users.RemoveIfGeneration(stored.SessionID, stored.SessionGeneration)
+	if err != nil {
 		return s.sendReject(c, messages.RejectAuthenticatorFail, "Session setup failed")
 	}
 	// This session brings its own access tokens and channel, both of which feed
@@ -1311,7 +1290,7 @@ func (s *Server) joinChannelFor(userID uint32) uint32 {
 	if target == root {
 		return root
 	}
-	if _, exists := s.chans.GetChannel(target); !exists {
+	if ch, exists := s.chans.GetChannel(target); !exists || ch.IsTemporary {
 		return root
 	}
 	if !s.aclCheck(subject, target, mumble.PermissionEnter) {
@@ -1321,21 +1300,6 @@ func (s *Server) joinChannelFor(userID uint32) uint32 {
 		return root
 	}
 	return target
-}
-
-// lookupRegisteredUser returns UserID and credentials for a username on this server's registered_users.
-func (s *Server) lookupRegisteredUser(username string) (userID uint32, passwordHash, certHash string, found bool) {
-	var u struct {
-		UserID       int32
-		PasswordHash string
-		CertHash     string
-	}
-	err := s.db.Table("registered_users").Where("server_id = ? AND name = ?", s.chans.ServerID(), username).
-		Select("user_id", "password_hash", "cert_hash").First(&u).Error
-	if err != nil {
-		return 0, "", "", false
-	}
-	return uint32(u.UserID), u.PasswordHash, u.CertHash, true
 }
 
 func registeredUserCredentialsValid(storedPasswordHash, storedCertHash, providedPassword, presentedCertHash string) bool {
@@ -1410,10 +1374,12 @@ func (s *Server) negotiateCryptoMode(c *connection.Conn) crypto.Mode {
 // list → self UserState → Active roster → ServerSync → ServerConfig.
 func (s *Server) sendSync(c *connection.Conn, u mumble.User, ref cluster.SessionRef) error {
 	mode := s.negotiateCryptoMode(c)
-	if updated, ok := s.users.UpdateUser(u.SessionID, func(live *mumble.User) {
+	if updated, ok := s.users.UpdateUserRef(ref, func(live *mumble.User) {
 		live.CryptoMode = cryptoModeString(mode)
 	}); ok {
 		u = updated
+	} else {
+		return cluster.ErrStaleSession
 	}
 	c.Crypt = crypto.NewCryptState(mode)
 	key, encNonce, decNonce := s.generateCryptSetup(mode)
@@ -1429,6 +1395,11 @@ func (s *Server) sendSync(c *connection.Conn, u mumble.User, ref cluster.Session
 	// the sender when the client sends its first UDP packet (ping/voice) after CryptSetup.
 	// Map-only: if disconnect cleanup already closed this session, the detached
 	// control queue makes the next SendInitial fail and aborts the sync.
+	s.channelTxn.Lock()
+	defer s.channelTxn.Unlock()
+	if snap, ok := s.registry.Snapshot(ref); !ok || snap.State != cluster.StateSyncing {
+		return cluster.ErrStaleSession
+	}
 	s.registerConnOnly(u.SessionID, c)
 	initial := func(msgType protocol.MessageType, msg messages.Message) error {
 		return s.control.SendInitial(ref, cluster.ControlMessage{Type: msgType, Message: msg})
@@ -1631,17 +1602,12 @@ func (s *Server) handleUserRemove(msgType protocol.MessageType, payload []byte, 
 			_ = s.bans.Replace(updated)
 		}
 	}
-	channelID := target.ChannelID
 	targetRef := cluster.SessionRef{SessionID: ur.Session, Generation: target.SessionGeneration}
 	if s.beginCloseAnnounced(ur.Session, target.SessionGeneration) {
 		s.Broadcast(ur.Session, protocol.MessageUserRemove, &ur)
 	}
 	s.sendThenClose(targetRef, protocol.MessageUserRemove, &ur)
-	s.users.RemoveIfGeneration(ur.Session, target.SessionGeneration)
-	s.UnregisterConn(targetRef)
-	if channelID != 0 {
-		s.UpdateChannelCrypto(channelID)
-	}
+	s.detachCoreSession(targetRef, false)
 	return nil
 }
 
@@ -1700,7 +1666,14 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 		return err
 	}
 
-	sender, ok := s.users.Snapshot(c.SessionID())
+	if us.Has(messages.UserStateSetChannelID) || len(us.ListeningChannelAdd)+len(us.ListeningChannelRemove)+len(us.ListeningVolumeAdjustment) != 0 {
+		s.channelTxn.Lock()
+		defer s.channelTxn.Unlock()
+	}
+	if !s.peerActive(c) {
+		return nil
+	}
+	sender, ok := s.users.SnapshotRef(cluster.SessionRef{SessionID: c.SessionID(), Generation: c.SessionGeneration()})
 	if !ok {
 		return nil
 	}
@@ -1843,7 +1816,7 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 	// A client that starts recording on a server which forbids it is disconnected,
 	// not merely ignored (Messages.cpp:1057-1070).
 	if us.Has(messages.UserStateSetRecording) && us.Recording && !target.Recording && !s.recordingAllowed() {
-		s.sendThenClose(cluster.SessionRef{SessionID: targetSession, Generation: target.SessionGeneration}, protocol.MessageUserRemove, &messages.UserRemove{
+		go s.sendThenClose(cluster.SessionRef{SessionID: targetSession, Generation: target.SessionGeneration}, protocol.MessageUserRemove, &messages.UserRemove{
 			Session: targetSession,
 			Reason:  "Recording is not allowed on this server",
 		})
@@ -1862,6 +1835,8 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 	}
 
 	channelMoved := false
+	oldChannelID := target.ChannelID
+	targetRef := refForUser(target)
 	var maySpeakAtDest bool
 	if us.Has(messages.UserStateSetChannelID) && s.chans != nil {
 		if _, exists := s.chans.GetChannel(us.ChannelID); !exists {
@@ -1890,8 +1865,9 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 			return nil
 		}
 		channelMoved = true
-		oldChannelID := target.ChannelID
-		s.users.SetChannel(targetSession, us.ChannelID)
+		if _, ok := s.users.UpdateUserRef(targetRef, func(live *mumble.User) { live.ChannelID = us.ChannelID }); !ok {
+			return nil
+		}
 		target.ChannelID = us.ChannelID
 		s.invalidateACLCache()
 		s.UpdateChannelCrypto(oldChannelID)
@@ -1910,7 +1886,7 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 	}
 
 	var priorityChanged, suppressChanged bool
-	updated, ok := s.users.UpdateUser(targetSession, func(u *mumble.User) {
+	updated, ok := s.users.UpdateUserRef(targetRef, func(u *mumble.User) {
 		applySelfVoiceState(&u.VoiceState, &us)
 		applyAdminVoiceState(&u.VoiceState, &us)
 		if channelMoved {
@@ -1970,6 +1946,7 @@ func (s *Server) handleUserState(msgType protocol.MessageType, payload []byte, c
 		// Preserve Murmur's PermissionQuery/UserState ordering, then refresh the
 		// moved user's recipient-specific lock state for @in/@out/@sub rules.
 		s.RefreshEnterStatesFor(targetSession)
+		s.cleanEmptyTemporaryLocked(oldChannelID)
 	}
 
 	if us.Has(messages.UserStateSetRecording) {
@@ -2013,204 +1990,6 @@ func (s *Server) broadcastRecordingAnnouncement(name string, recording bool) {
 // shared edge.CryptSetupResync so a Remote Edge behaves identically.
 func (s *Server) handleCryptSetup(msgType protocol.MessageType, payload []byte, ctx interface{}) error {
 	return edge.CryptSetupResync(ctx.(*connection.Conn), payload)
-}
-
-func (s *Server) handleChannelState(msgType protocol.MessageType, payload []byte, c Peer) error {
-	if !s.peerActive(c) {
-		return nil
-	}
-	var cs messages.ChannelState
-	if err := cs.Unmarshal(payload); err != nil {
-		return err
-	}
-	u, ok := s.users.Snapshot(c.SessionID())
-	if !ok {
-		return nil
-	}
-	if cs.ChannelID == 0 {
-		parent := cs.Parent
-		if parent == 0 {
-			parent = s.chans.RootID()
-		}
-		if !s.aclCheck(acl.SubjectOf(u), parent, mumble.PermissionMakeChannel) {
-			_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: parent, Type: messages.DenyPermission, Reason: "Cannot create channel"})
-			return nil
-		}
-		ch := s.chans.Create(parent, cs.Name, cs.Description, cs.Position, cs.Temporary, cs.MaxUsers)
-		if ch == nil {
-			_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{Type: messages.DenyPermission, Reason: "Cannot create channel"})
-			return nil
-		}
-		s.BroadcastChannelState(ch)
-		return nil
-	}
-	opts := channel.UpdateOpts{}
-	hasMetadataChange := false
-	if cs.Name != "" {
-		opts.Name = &cs.Name
-		hasMetadataChange = true
-	}
-	if cs.Description != "" {
-		opts.Description = &cs.Description
-		hasMetadataChange = true
-	}
-	if cs.Position != 0 {
-		opts.Position = &cs.Position
-		hasMetadataChange = true
-	}
-	if cs.MaxUsers != 0 {
-		opts.MaxUsers = &cs.MaxUsers
-		hasMetadataChange = true
-	}
-	if cs.Temporary {
-		opts.Temporary = &cs.Temporary
-		hasMetadataChange = true
-	}
-
-	ch, exists := s.chans.GetChannel(cs.ChannelID)
-	if !exists {
-		return nil
-	}
-	desiredLinks := make(map[uint32]bool, len(ch.Links))
-	for _, id := range ch.Links {
-		desiredLinks[id] = true
-	}
-	originalLinks := make(map[uint32]bool, len(desiredLinks))
-	for id := range desiredLinks {
-		originalLinks[id] = true
-	}
-	hasLinkChange := len(cs.Links) > 0 || len(cs.LinksAdd) > 0 || len(cs.LinksRemove) > 0
-	if len(cs.Links) > 0 {
-		desiredLinks = make(map[uint32]bool, len(cs.Links))
-		for _, id := range cs.Links {
-			desiredLinks[id] = true
-		}
-	}
-	for _, id := range cs.LinksAdd {
-		desiredLinks[id] = true
-	}
-	for _, id := range cs.LinksRemove {
-		delete(desiredLinks, id)
-	}
-	if hasMetadataChange && !s.aclCheck(acl.SubjectOf(u), cs.ChannelID, mumble.PermissionWrite) {
-		_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: cs.ChannelID, Type: messages.DenyPermission})
-		return nil
-	}
-	if hasLinkChange {
-		for id := range desiredLinks {
-			if originalLinks[id] {
-				continue
-			}
-			if id == cs.ChannelID || !s.aclCheck(acl.SubjectOf(u), cs.ChannelID, mumble.PermissionLinkChannel) ||
-				!s.aclCheck(acl.SubjectOf(u), id, mumble.PermissionLinkChannel) {
-				_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: cs.ChannelID, Type: messages.DenyPermission})
-				return nil
-			}
-		}
-		for _, id := range ch.Links {
-			if desiredLinks[id] {
-				continue
-			}
-			if !s.aclCheck(acl.SubjectOf(u), cs.ChannelID, mumble.PermissionLinkChannel) &&
-				!s.aclCheck(acl.SubjectOf(u), id, mumble.PermissionLinkChannel) {
-				_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: cs.ChannelID, Type: messages.DenyPermission})
-				return nil
-			}
-		}
-	}
-	if hasMetadataChange && s.chans.Update(cs.ChannelID, opts) {
-		if updated, ok := s.chans.GetChannel(cs.ChannelID); ok {
-			s.BroadcastChannelState(updated)
-		}
-	}
-	if hasLinkChange {
-		desired := make([]uint32, 0, len(desiredLinks))
-		for id := range desiredLinks {
-			desired = append(desired, id)
-		}
-		changed, updated := s.chans.UpdateLinks(cs.ChannelID, desired)
-		if !updated {
-			_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: cs.ChannelID, Type: messages.DenyPermission})
-			return nil
-		}
-		for _, id := range changed {
-			if linked, ok := s.chans.GetChannel(id); ok {
-				s.BroadcastChannelState(linked)
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Server) handleChannelRemove(msgType protocol.MessageType, payload []byte, c Peer) error {
-	if !s.peerActive(c) {
-		return nil
-	}
-	var cr messages.ChannelRemove
-	if err := cr.Unmarshal(payload); err != nil {
-		return err
-	}
-	u, ok := s.users.Snapshot(c.SessionID())
-	if !ok {
-		return nil
-	}
-	if !s.aclCheck(acl.SubjectOf(u), cr.ChannelID, mumble.PermissionWrite) {
-		_ = c.WriteMessage(protocol.MessagePermissionDenied, &messages.PermissionDenied{ChannelID: cr.ChannelID, Type: messages.DenyPermission})
-		return nil
-	}
-	ch, ok := s.chans.GetChannel(cr.ChannelID)
-	if !ok {
-		return nil
-	}
-	parentID := ch.ParentID
-	if parentID == 0 {
-		parentID = s.chans.RootID()
-	}
-	for _, mu := range s.users.SnapshotByChannel(cr.ChannelID) {
-		sid := mu.SessionID
-		// Resolved before UpdateUser — see maySpeak.
-		maySpeak := s.maySpeak(acl.SubjectOf(mu), parentID)
-		s.users.SetChannel(sid, parentID)
-		var priorityChanged, suppressChanged bool
-		updated, ok := s.users.UpdateUser(sid, func(u *mumble.User) {
-			priorityChanged, suppressChanged = applyChannelEnterEffects(u, maySpeak)
-		})
-		if !ok {
-			continue
-		}
-		// Minimal {session, channel_id} delta per moved user, plus suppress/priority
-		// speaker only when userEnterChannel actually flipped them, matching murmur
-		// rather than broadcasting a full snapshot.
-		state := &messages.UserState{
-			Session:   sid,
-			ChannelID: parentID,
-			SetFields: messages.UserStateSetSession | messages.UserStateSetChannelID,
-		}
-		if priorityChanged {
-			state.SetFields |= messages.UserStateSetPrioritySpeaker
-		}
-		if suppressChanged {
-			state.Suppress = updated.Suppress
-			state.SetFields |= messages.UserStateSetSuppress
-		}
-		s.Broadcast(0, protocol.MessageUserState, state)
-	}
-	// Listeners learn the channel is gone via a listening_channel_remove delta that
-	// precedes the ChannelRemove broadcast, mirroring murmur's ordering.
-	for _, sid := range s.listeners.RemoveChannel(cr.ChannelID) {
-		s.Broadcast(0, protocol.MessageUserState, &messages.UserState{
-			Session:                sid,
-			SetFields:              messages.UserStateSetSession,
-			ListeningChannelRemove: []uint32{cr.ChannelID},
-		})
-	}
-	// The channel these users were in is going away, and they have all moved.
-	s.invalidateACLCache()
-	if s.chans.Remove(cr.ChannelID) {
-		s.Broadcast(0, protocol.MessageChannelRemove, &cr)
-	}
-	s.UpdateChannelCrypto(parentID)
-	return nil
 }
 
 func (s *Server) handleTextMessage(msgType protocol.MessageType, payload []byte, c Peer) error {
@@ -2348,6 +2127,7 @@ func (s *Server) handleUDPTunnel(msgType protocol.MessageType, payload []byte, c
 	if err != nil {
 		return err
 	}
+	c.RecordUserStatsVoice(len(payload))
 	return s.router.RouteRef(cluster.SessionRef{SessionID: c.SessionID(), Generation: c.SessionGeneration()}, frame)
 }
 
@@ -2376,22 +2156,6 @@ func (s *Server) handleBanList(msgType protocol.MessageType, payload []byte, c P
 	bl.Bans = s.bans.List()
 	bl.Query = false
 	_ = c.WriteMessage(protocol.MessageBanList, &bl)
-	return nil
-}
-
-func (s *Server) handleACL(msgType protocol.MessageType, payload []byte, c Peer) error {
-	if !s.peerActive(c) {
-		return nil
-	}
-	var aclMsg messages.ACL
-	if len(payload) > 0 {
-		_ = aclMsg.Unmarshal(payload)
-	}
-	if aclMsg.Query {
-		aclMsg.Query = false
-		aclMsg.InheritACLs = true
-		_ = c.WriteMessage(protocol.MessageACL, &aclMsg)
-	}
 	return nil
 }
 
@@ -2452,60 +2216,13 @@ func (s *Server) sendRequestedBlobs(c Peer, rb *messages.RequestBlob) {
 	}
 }
 
-func (s *Server) handleUserStats(msgType protocol.MessageType, payload []byte, c Peer) error {
-	if !s.peerActive(c) {
-		return nil
-	}
-	var req messages.UserStats
-	if len(payload) > 0 {
-		_ = req.Unmarshal(payload)
-	}
-	if req.Session == 0 {
-		req.Session = c.SessionID()
-	}
-	if s.users.Exists(req.Session) {
-		_ = c.WriteMessage(protocol.MessageUserStats, &req)
-	}
+func (s *Server) handleQueryUsers(_ protocol.MessageType, payload []byte, c Peer) error {
+	s.queryUsersForPeer(payload, c)
 	return nil
 }
 
-func (s *Server) handleQueryUsers(msgType protocol.MessageType, payload []byte, c Peer) error {
-	if !s.peerActive(c) {
-		return nil
-	}
-	var qu messages.QueryUsers
-	if len(payload) > 0 {
-		_ = qu.Unmarshal(payload)
-	}
-	resp := messages.QueryUsers{}
-	resolved, err := s.authority.Resolve(context.Background(), identity.ResolveRequest{UserIDs: qu.IDs, Names: qu.Names})
-	if err != nil {
-		resp.Names = make([]string, len(qu.IDs))
-		resp.IDs = make([]uint32, len(qu.Names))
-		_ = c.WriteMessage(protocol.MessageQueryUsers, &resp)
-		return nil
-	}
-	nameByID := make(map[uint32]string, len(resolved))
-	idByName := make(map[string]uint32, len(resolved))
-	for _, item := range resolved {
-		if item.Eligible {
-			nameByID[item.UserID] = item.Name
-			idByName[item.Name] = item.UserID
-		}
-	}
-	for _, userID := range qu.IDs {
-		resp.Names = append(resp.Names, nameByID[userID])
-	}
-	for _, name := range qu.Names {
-		resp.IDs = append(resp.IDs, idByName[name])
-	}
-	_ = c.WriteMessage(protocol.MessageQueryUsers, &resp)
-	return nil
-}
-
-func (s *Server) handleUserList(msgType protocol.MessageType, payload []byte, ctx interface{}) error {
-	_ = ctx
-	_ = payload
+func (s *Server) handleUserList(_ protocol.MessageType, payload []byte, c Peer) error {
+	s.manageUsersForPeer(payload, c)
 	return nil
 }
 

@@ -64,16 +64,12 @@ func (s *Server) controlFailed(ref cluster.SessionRef, _ error) {
 			s.Broadcast(ref.SessionID, protocol.MessageUserRemove, &messages.UserRemove{Session: ref.SessionID})
 		}
 	})
-	s.UnregisterConn(ref)
-	if u, ok := s.users.RemoveIfGeneration(ref.SessionID, ref.Generation); ok && u.ChannelID != 0 {
-		s.UpdateChannelCrypto(u.ChannelID)
-	}
+	s.detachCoreSession(ref, false)
 }
 
 // closeFailedSync rolls back a session whose initial sync failed: no Active
 // commit, no join announce, and every binding is cleaned generation-safe.
 func (s *Server) closeFailedSync(ref cluster.SessionRef) {
 	_ = s.control.AbortSync(ref)
-	s.UnregisterConn(ref)
-	s.users.RemoveIfGeneration(ref.SessionID, ref.Generation)
+	s.detachCoreSession(ref, false)
 }

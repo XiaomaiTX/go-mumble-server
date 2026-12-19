@@ -2,6 +2,7 @@ package mumble
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 
@@ -58,14 +59,12 @@ func (s *Server) AuthenticateRemote(ctx context.Context, instance cluster.EdgeIn
 	if result.Decision != identity.DecisionAllow || !resolved.Eligible || resolved.Name == "" {
 		return reject(messages.RejectWrongUserPW, "Invalid credentials")
 	}
-	u := pkgmumble.User{UserID: resolved.UserID, ChannelID: s.joinChannelFor(resolved.UserID), Name: resolved.Name, AccessTokens: sanitizedClientTokens(req.Tokens), ExternalGroups: append([]string(nil), resolved.Groups...), ExternalIdentity: s.authority.External(), IdentityVersion: resolved.IdentityVersion, PolicyVersion: resolved.PolicyVersion, IdentityLastValidatedAt: time.Now(), IsSuperUser: resolved.IsSuperUser, ClientVersion: req.ClientVersion, Address: req.RemoteIP, CertHash: req.CertHash, CertificateVerified: req.CertificateVerified}
-	stored, ok := s.users.Add(u)
-	if !ok {
+	u := pkgmumble.User{UserID: resolved.UserID, Name: resolved.Name, AccessTokens: sanitizedClientTokens(req.Tokens), ExternalGroups: append([]string(nil), resolved.Groups...), ExternalIdentity: s.authority.External(), IdentityVersion: resolved.IdentityVersion, PolicyVersion: resolved.PolicyVersion, IdentityLastValidatedAt: time.Now(), IsSuperUser: resolved.IsSuperUser, ClientVersion: req.ClientVersion, Address: req.RemoteIP, CertHash: req.CertHash, CertificateVerified: req.CertificateVerified}
+	stored, ref, err := s.admitUser(ctx, u, instance.EdgeID, nil)
+	if errors.Is(err, errSessionCapacity) {
 		return reject(messages.RejectServerFull, "Server full")
 	}
-	ref := cluster.SessionRef{SessionID: stored.SessionID, Generation: stored.SessionGeneration}
-	if err := s.registry.Bind(ref, instance.EdgeID); err != nil {
-		s.users.RemoveIfGeneration(ref.SessionID, ref.Generation)
+	if err != nil {
 		return reject(messages.RejectAuthenticatorFail, "Session setup failed")
 	}
 	s.invalidateACLCache()
@@ -74,18 +73,21 @@ func (s *Server) AuthenticateRemote(ctx context.Context, instance cluster.EdgeIn
 
 func (s *Server) TransportReadyRemote(ctx context.Context, instance cluster.EdgeInstanceRef, event cluster.SessionEvent, sink cluster.ControlSink) error {
 	if !s.remoteSessionOwned(instance, event.Session) {
+		_ = sink.Close()
 		return cluster.ErrStaleSession
 	}
 	u, ok := s.users.SnapshotRef(event.Session)
 	if !ok {
+		_ = sink.Close()
 		return cluster.ErrStaleSession
 	}
 	if event.CryptoMode != "" {
-		if updated, found := s.users.UpdateUser(event.Session.SessionID, func(live *pkgmumble.User) { live.CryptoMode = event.CryptoMode }); found {
+		if updated, found := s.users.UpdateUserRef(event.Session, func(live *pkgmumble.User) { live.CryptoMode = event.CryptoMode }); found {
 			u = updated
 		}
 	}
 	if err := s.control.BeginSync(event.Session, sink, controlDeferredLimit); err != nil {
+		_ = sink.Close()
 		return err
 	}
 	if err := s.sendRemoteSync(u, event.Session); err != nil {
@@ -101,6 +103,8 @@ func (s *Server) TransportReadyRemote(ctx context.Context, instance cluster.Edge
 }
 
 func (s *Server) sendRemoteSync(u pkgmumble.User, ref cluster.SessionRef) error {
+	s.channelTxn.Lock()
+	defer s.channelTxn.Unlock()
 	initial := func(t protocol.MessageType, m messages.Message) error {
 		return s.control.SendInitial(ref, cluster.ControlMessage{Type: t, Message: m})
 	}
@@ -142,7 +146,13 @@ func (s *Server) sendRemoteSync(u pkgmumble.User, ref cluster.SessionRef) error 
 }
 
 func (s *Server) ControlRemote(_ context.Context, instance cluster.EdgeInstanceRef, msg cluster.ControlWire) error {
-	if !s.remoteSessionOwned(instance, msg.Session) {
+	snap, exists := s.registry.Snapshot(msg.Session)
+	if !exists {
+		// Revocation and disconnect can race a frame already queued by the Edge.
+		// It cannot mutate a successor and must not disconnect unrelated peers.
+		return nil
+	}
+	if !s.remoteSnapshotOwned(instance, snap) {
 		return cluster.ErrStaleSession
 	}
 	kind := protocol.MessageType(msg.MessageType)
@@ -152,12 +162,28 @@ func (s *Server) ControlRemote(_ context.Context, instance cluster.EdgeInstanceR
 	return s.CoreIngressHandler()(kind, append([]byte(nil), msg.Payload...), remotePeer{server: s, ref: msg.Session})
 }
 func (s *Server) VoiceRemote(_ context.Context, instance cluster.EdgeInstanceRef, voice cluster.VoiceUp) error {
-	if !s.remoteSessionOwned(instance, voice.Session) || !s.registry.Active(voice.Session) {
+	snap, exists := s.registry.Snapshot(voice.Session)
+	if !exists {
+		return nil // late packet for an already-closed generation
+	}
+	if !s.remoteSnapshotOwned(instance, snap) {
 		return cluster.ErrStaleSession
+	}
+	if !s.registry.Active(voice.Session) {
+		return nil
 	}
 	voice.Frame.OpusData = append([]byte(nil), voice.Frame.OpusData...)
 	return s.router.RouteRef(voice.Session, voice.Frame)
 }
+
+// ReportRemoteUserStats is negotiated separately from login/control and never
+// lets Edge-supplied telemetry choose a different session generation or owner.
+func (s *Server) ReportRemoteUserStats(instance cluster.EdgeInstanceRef, report cluster.UserStatsUp) {
+	if instance.Valid() && instance.EdgeID != cluster.LocalEdgeID {
+		s.recordUserStats(report.Session, instance, report.Sample)
+	}
+}
+
 func (s *Server) DisconnectRemote(instance cluster.EdgeInstanceRef, event cluster.SessionEvent) {
 	if s.remoteSessionOwned(instance, event.Session) {
 		s.cleanupRemote(event.Session)
@@ -170,25 +196,16 @@ func (s *Server) EdgeDisconnected(instance cluster.EdgeInstanceRef) {
 	s.dispatcher.RegisterVoiceTransport(instance.EdgeID, nil)
 }
 func (s *Server) remoteSessionOwned(instance cluster.EdgeInstanceRef, ref cluster.SessionRef) bool {
-	g, ok := s.registry.EdgeGeneration(instance.EdgeID)
-	if !ok || g != instance.Generation {
-		return false
-	}
 	snap, ok := s.registry.Snapshot(ref)
-	return ok && snap.Edge == instance.EdgeID
+	return ok && s.remoteSnapshotOwned(instance, snap)
+}
+
+func (s *Server) remoteSnapshotOwned(instance cluster.EdgeInstanceRef, snap cluster.SessionSnapshot) bool {
+	g, ok := s.registry.EdgeGeneration(instance.EdgeID)
+	return ok && g == instance.Generation && snap.Edge == instance.EdgeID
 }
 func (s *Server) cleanupRemote(ref cluster.SessionRef) {
-	u, exists := s.users.SnapshotRef(ref)
-	announced := s.UnregisterConn(ref)
-	removed, ok := s.users.RemoveIfGeneration(ref.SessionID, ref.Generation)
-	if announced {
-		s.Broadcast(ref.SessionID, protocol.MessageUserRemove, &messages.UserRemove{Session: ref.SessionID})
-	}
-	if ok && removed.ChannelID != 0 {
-		s.UpdateChannelCrypto(removed.ChannelID)
-	} else if exists && u.ChannelID != 0 {
-		s.UpdateChannelCrypto(u.ChannelID)
-	}
+	s.detachCoreSession(ref, true)
 }
 
 type remotePeer struct {
@@ -203,4 +220,5 @@ func (p remotePeer) WriteMessage(t protocol.MessageType, m messages.Message) err
 }
 
 var _ cluster.RemoteEdgeBackend = (*Server)(nil)
+var _ cluster.UserStatsSink = (*Server)(nil)
 var _ Peer = remotePeer{}

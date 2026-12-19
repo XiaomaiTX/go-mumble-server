@@ -8,8 +8,6 @@ import (
 	"github.com/dchote/go-mumble-server/internal/connection"
 	"github.com/dchote/go-mumble-server/internal/edge"
 	pkgmumble "github.com/dchote/go-mumble-server/pkg/mumble"
-	"github.com/dchote/go-mumble-server/pkg/mumble/protocol"
-	"github.com/dchote/go-mumble-server/pkg/mumble/protocol/messages"
 )
 
 // LocalEdge adapts the shared client runtime's physical transport events onto
@@ -38,11 +36,14 @@ func (e *LocalEdge) Ingress() *edge.ClientIngressRouter {
 	return edge.NewClientIngressRouter(e.core.EdgeIngressHandler(), e.core.CoreIngressHandler())
 }
 
-// SetupConn installs the Core-side sink for client-advertised TCP latency.
-// Ping replies themselves terminate inside connection.Conn at the edge.
+// SetupConn installs the local Core sink for bounded diagnostic snapshots.
+// Ping replies, UDP crypto, and voice activity observation stay at the Edge.
 func (e *LocalEdge) SetupConn(c *connection.Conn) {
-	c.SetPingReporter(func(pc *connection.Conn, avgMicros float32) {
-		e.core.UserManager().SetPing(pc.SessionID(), avgMicros)
+	c.SetUserStatsReporter(func(pc *connection.Conn, sample cluster.UserStatsSnapshot) {
+		ref := cluster.SessionRef{SessionID: pc.SessionID(), Generation: pc.SessionGeneration()}
+		if generation, ok := e.core.registry.EdgeGeneration(cluster.LocalEdgeID); ok {
+			e.core.recordUserStats(ref, cluster.EdgeInstanceRef{EdgeID: cluster.LocalEdgeID, Generation: generation}, sample)
+		}
 	})
 }
 
@@ -72,16 +73,7 @@ func (e *LocalEdge) OnClose(c *connection.Conn) {
 	var removed bool
 	var u pkgmumble.User
 	if ref.Valid() {
-		announced := ms.UnregisterConn(ref)
-		u, removed = ms.UserManager().RemoveIfGeneration(sid, ref.Generation)
-		if removed && u.ChannelID != 0 {
-			ms.UpdateChannelCrypto(u.ChannelID)
-		}
-		// Only sessions whose join was announced get a UserRemove; a
-		// never-announced session must not produce a ghost removal.
-		if announced {
-			ms.Broadcast(sid, protocol.MessageUserRemove, &messages.UserRemove{Session: sid, Actor: 0})
-		}
+		u, removed = ms.detachCoreSession(ref, true)
 	}
 	if name != "" || removed {
 		n := name
