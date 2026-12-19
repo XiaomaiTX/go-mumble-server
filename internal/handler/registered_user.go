@@ -1,14 +1,16 @@
 package handler
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/dchote/go-mumble-server/internal/auth"
+	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/database/models"
+	"github.com/dchote/go-mumble-server/internal/httputil"
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
 )
@@ -16,6 +18,14 @@ import (
 // RegisteredUserHandler handles Mumble registered-user REST endpoints.
 type RegisteredUserHandler struct {
 	db *gorm.DB
+	// OnDelete optionally synchronizes the active instance's persisted
+	// unregister with Core session revocation. Call persist under the Core
+	// identity guard, and revoke that ID only after persist returns nil.
+	// An already-unregistered ID is a successful, idempotent deletion.
+	OnDelete func(ctx context.Context, userID uint32, persist func() error) error
+	// OnUpdate validates and publishes a canonical rename through Core. It
+	// must not publish the change until persist has committed successfully.
+	OnUpdate func(ctx context.Context, userID uint32, changes database.RegisteredUserUpdate, persist func() error) error
 }
 
 // NewRegisteredUserHandler creates a RegisteredUserHandler.
@@ -31,9 +41,10 @@ func (h *RegisteredUserHandler) List(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid server id"}`, http.StatusBadRequest)
 		return
 	}
-	var users []models.RegisteredUser
-	if err := h.db.Where("server_id = ?", serverID).Find(&users).Error; err != nil {
-		http.Error(w, `{"error":"failed to list users"}`, http.StatusInternalServerError)
+	store := database.NewRegisteredUserStore(h.db, uint(serverID))
+	users, err := store.List(r.Context())
+	if err != nil {
+		writeRegisteredUserStoreError(w, err, "failed to list users")
 		return
 	}
 	type resp struct {
@@ -78,26 +89,17 @@ func (h *RegisteredUserHandler) Create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"password is required"}`, http.StatusBadRequest)
 		return
 	}
-	var maxID sql.NullInt32
-	h.db.Model(&models.RegisteredUser{}).Where("server_id = ?", serverID).Select("MAX(user_id)").Scan(&maxID)
-	nextID := int32(1)
-	if maxID.Valid && maxID.Int32 >= 0 {
-		nextID = maxID.Int32 + 1
-	}
 	passwordHash, err := auth.HashArgon2id(body.Password)
 	if err != nil {
 		http.Error(w, `{"error":"failed to hash password"}`, http.StatusInternalServerError)
 		return
 	}
-	user := models.RegisteredUser{
-		ServerID:     uint(serverID),
-		UserID:       nextID,
-		Name:         body.Name,
-		PasswordHash: passwordHash,
-		Email:        body.Email,
-	}
-	if err := h.db.Create(&user).Error; err != nil {
-		http.Error(w, `{"error":"failed to create user"}`, http.StatusInternalServerError)
+	store := database.NewRegisteredUserStore(h.db, uint(serverID))
+	user, err := store.Create(r.Context(), models.RegisteredUser{
+		Name: body.Name, PasswordHash: passwordHash, Email: body.Email,
+	})
+	if err != nil {
+		writeRegisteredUserStoreError(w, err, "failed to create user")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -117,8 +119,8 @@ func (h *RegisteredUserHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := strconv.ParseInt(userIDStr, 10, 32)
-	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+	if err != nil || userID <= 0 {
+		writeRegisteredUserStoreError(w, database.ErrRegisteredUserInvalidID, "invalid user id")
 		return
 	}
 	var body struct {
@@ -130,35 +132,25 @@ func (h *RegisteredUserHandler) Update(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
-	var user models.RegisteredUser
-	if err := h.db.Where("server_id = ? AND user_id = ?", serverID, userID).First(&user).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
-			return
-		}
-		http.Error(w, `{"error":"failed to get user"}`, http.StatusInternalServerError)
-		return
-	}
-	updates := map[string]interface{}{}
-	if body.Name != nil {
-		updates["name"] = *body.Name
-	}
+	changes := database.RegisteredUserUpdate{Name: body.Name, Email: body.Email}
 	if body.Password != nil && *body.Password != "" {
 		hash, err := auth.HashArgon2id(*body.Password)
 		if err != nil {
 			http.Error(w, `{"error":"failed to hash password"}`, http.StatusInternalServerError)
 			return
 		}
-		updates["password_hash"] = hash
+		changes.PasswordHash = &hash
 	}
-	if body.Email != nil {
-		updates["email"] = *body.Email
+	store := database.NewRegisteredUserStore(h.db, uint(serverID))
+	persist := func() error { return store.Update(r.Context(), uint32(userID), changes) }
+	if h.OnUpdate != nil && uint(serverID) == database.DefaultVirtualServerID {
+		err = h.OnUpdate(r.Context(), uint32(userID), changes, persist)
+	} else {
+		err = persist()
 	}
-	if len(updates) > 0 {
-		if err := h.db.Model(&user).Updates(updates).Error; err != nil {
-			http.Error(w, `{"error":"failed to update user"}`, http.StatusInternalServerError)
-			return
-		}
+	if err != nil {
+		writeRegisteredUserStoreError(w, err, "failed to update user")
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -173,13 +165,40 @@ func (h *RegisteredUserHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := strconv.ParseInt(userIDStr, 10, 32)
-	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+	if err != nil || userID <= 0 {
+		writeRegisteredUserStoreError(w, database.ErrRegisteredUserInvalidID, "invalid user id")
 		return
 	}
-	if err := h.db.Where("server_id = ? AND user_id = ?", serverID, userID).Delete(&models.RegisteredUser{}).Error; err != nil {
-		http.Error(w, `{"error":"failed to delete user"}`, http.StatusInternalServerError)
+	store := database.NewRegisteredUserStore(h.db, uint(serverID))
+	persist := func() error { return store.Unregister(r.Context(), uint32(userID)) }
+	if h.OnDelete != nil && uint(serverID) == database.DefaultVirtualServerID {
+		err = h.OnDelete(r.Context(), uint32(userID), persist)
+	} else {
+		err = persist()
+	}
+	if err != nil {
+		writeRegisteredUserStoreError(w, err, "failed to delete user")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeRegisteredUserStoreError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, database.ErrRegisteredUserInvalidID):
+		httputil.WriteError(w, http.StatusBadRequest, "invalid user id", "invalid_registered_user_id", nil)
+	case errors.Is(err, database.ErrRegisteredUserInvalidName):
+		httputil.WriteError(w, http.StatusBadRequest, "invalid user name", "invalid_registered_user_name", nil)
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		httputil.WriteError(w, http.StatusNotFound, "user not found", "registered_user_not_found", nil)
+	case errors.Is(err, database.ErrRegisteredUserNameInUse):
+		httputil.WriteError(w, http.StatusConflict, "user name already in use", "registered_user_name_in_use", nil)
+	case errors.Is(err, database.ErrRegisteredUserIDExhausted):
+		httputil.WriteError(w, http.StatusConflict, "registered user ID space exhausted", "registered_user_id_exhausted", nil)
+	case errors.Is(err, database.ErrRegisteredUserStoreBusy):
+		w.Header().Set("Retry-After", "1")
+		httputil.WriteError(w, http.StatusServiceUnavailable, "registered user store busy; retry the request", "registered_user_store_busy", nil)
+	default:
+		httputil.WriteError(w, http.StatusInternalServerError, fallback, "registered_user_store_error", nil)
+	}
 }

@@ -55,5 +55,11 @@ func Open(path string) (*gorm.DB, error) {
 		return nil, err
 	}
 
+	if err := migrateRegisteredUserIDs(db); err != nil {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+		return nil, fmt.Errorf("migrate registered user IDs: %w", err)
+	}
 	return db, nil
 }
