@@ -1,6 +1,11 @@
 package channel
 
 import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"slices"
 	"sort"
 	"sync"
 
@@ -23,7 +28,8 @@ type Manager struct {
 
 type channelNode struct {
 	*mumble.Channel
-	Children []*channelNode
+	Children    []*channelNode
+	storedLinks []uint32 // actual persisted links, excluding the live temporary overlay
 }
 
 // NewManager creates a ChannelManager for a virtual server.
@@ -37,45 +43,33 @@ func NewManager(db *gorm.DB, serverID uint) *Manager {
 	return m
 }
 
-// Reload re-reads the channel tree from the database. Use when the DB may have
-// been modified outside this manager (e.g. by another process or REST when using
-// a fallback manager).
+// Reload re-reads permanent channels and retains live temporary channels whose
+// parents still exist. Readers see either the old tree or the complete new tree.
 func (m *Manager) Reload() {
 	defer m.notifyAuthorizationChange()
-	m.mu.Lock()
-	m.tree = make(map[uint32]*channelNode)
-	m.mu.Unlock()
 	m.load()
 }
 
 func (m *Manager) load() {
-	var rows []models.Channel
-	if err := m.db.Where("server_id = ?", m.serverID).Order("position, id").Find(&rows).Error; err != nil {
-		return
-	}
-	if len(rows) == 0 {
-		root := models.Channel{
-			ID:         0,
-			ServerID:   m.serverID,
-			ParentID:   nil,
-			Name:       "Root",
-			Position:   0,
-			InheritACL: true,
-		}
-		// GORM drops a zero-valued primary key from the INSERT, so SQLite
-		// auto-assigns id 1 and the root ends up somewhere RootID() (always 0)
-		// cannot find it — which silently voids every root-scoped ACL check.
-		// fixRootID moves it back to 0.
-		if err := m.db.Select("ID", "ServerID", "ParentID", "Name", "Position", "InheritACL").Create(&root).Error; err == nil {
-			rows = m.fixRootID([]models.Channel{root})
-		}
-	} else {
-		rows = m.fixRootID(rows)
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := EnsureRoot(m.db, m.serverID); err != nil {
+		slog.Error("cannot load channel root", "server_id", m.serverID, "error", err)
+		return
+	}
+	var rows []models.Channel
+	if err := m.db.Where("server_id = ? AND is_temporary = 0", m.serverID).Find(&rows).Error; err != nil {
+		slog.Error("cannot load channel tree", "server_id", m.serverID, "error", err)
+		return
+	}
+	var root *channelNode
+	children := make(map[uint32][]*channelNode)
 	for _, c := range rows {
-		nc := &channelNode{
+		if c.ID > math.MaxUint32 || (c.ParentID != nil && *c.ParentID > math.MaxUint32) {
+			slog.Error("channel or parent exceeds protocol ID range", "server_id", m.serverID, "channel_id", c.ID)
+			continue
+		}
+		n := &channelNode{
 			Channel: &mumble.Channel{
 				ID:          uint32(c.ID),
 				ParentID:    ptrToUint32(c.ParentID),
@@ -83,73 +77,152 @@ func (m *Manager) load() {
 				Description: c.Description,
 				Position:    c.Position,
 				MaxUsers:    c.MaxUsers,
-				IsTemporary: c.IsTemporary,
-				Links:       c.Links,
 				InheritACL:  c.InheritACL,
 			},
-			Children: nil,
+			storedLinks: c.Links,
 		}
-		m.tree[uint32(c.ID)] = nc
-	}
-	for _, nc := range m.tree {
-		if nc.ID == 0 {
-			continue // root has no parent
-		}
-		if p := m.tree[nc.ParentID]; p != nil {
-			p.Children = append(p.Children, nc)
+		if n.ID == rootChannelID {
+			root = n
+		} else if c.ParentID != nil {
+			children[n.ParentID] = append(children[n.ParentID], n)
 		}
 	}
-	for _, nc := range m.tree {
-		sort.Slice(nc.Children, func(i, j int) bool {
-			return nc.Children[i].Position < nc.Children[j].Position
-		})
+	if root == nil {
+		slog.Error("channel root is missing", "server_id", m.serverID)
+		return
 	}
+
+	// Only rooted channels are usable. In particular, never promote or expose
+	// a permanent child of a legacy temporary channel skipped by the query.
+	tree := make(map[uint32]*channelNode, len(rows))
+	var add func(*channelNode)
+	add = func(n *channelNode) {
+		tree[n.ID] = n
+		n.Children = children[n.ID]
+		for _, child := range n.Children {
+			add(child)
+		}
+	}
+	add(root)
+	for id, old := range m.tree {
+		if parent := tree[old.ParentID]; old.IsTemporary && parent != nil && !parent.IsTemporary && tree[id] == nil {
+			temp := &channelNode{Channel: cloneChannel(old.Channel)}
+			tree[id] = temp
+			parent.Children = append(parent.Children, temp)
+		}
+	}
+
+	// Normalize legacy one-sided permanent links for clients and authorization.
+	// Keep the raw persisted values so a later mutation can repair the rows.
+	adjacent := make(map[uint32]map[uint32]bool)
+	addEdge := func(from, to uint32) {
+		if adjacent[from] == nil {
+			adjacent[from] = make(map[uint32]bool)
+		}
+		adjacent[from][to] = true
+	}
+	for id, n := range tree {
+		links := n.storedLinks
+		if n.IsTemporary {
+			links = n.Links
+		}
+		for _, linkedID := range links {
+			if other := tree[linkedID]; linkedID != id && other != nil && (n.IsTemporary || !other.IsTemporary) {
+				addEdge(id, linkedID)
+				addEdge(linkedID, id)
+			}
+		}
+	}
+	for id, n := range tree {
+		n.Links = sortedLinkIDs(adjacent[id])
+		sortChildren(n)
+	}
+	m.tree = tree
 }
 
-// fixRootID migrates the root channel to ID 0 if the database has it at a
-// different ID, which happens whenever the row was inserted with an
-// auto-assigned primary key.
-func (m *Manager) fixRootID(rows []models.Channel) []models.Channel {
-	var rootIdx int = -1
-	hasZero := false
-	for i, c := range rows {
-		if c.ParentID == nil {
-			rootIdx = i
+func sortChildren(parent *channelNode) {
+	sort.Slice(parent.Children, func(i, j int) bool {
+		a, b := parent.Children[i], parent.Children[j]
+		if a.Position != b.Position {
+			return a.Position < b.Position
 		}
-		if c.ID == 0 {
-			hasZero = true
+		return a.ID < b.ID
+	})
+}
+
+// EnsureRoot validates or initializes the globally unique protocol root (ID 0).
+// It never takes a root slot from historical servers, even if it was soft deleted.
+func EnsureRoot(db *gorm.DB, serverID uint) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var slot models.Channel
+		err := tx.Unscoped().Where("id = ?", rootChannelID).Take(&slot).Error
+		if err == nil {
+			if slot.ServerID != serverID || slot.DeletedAt.Valid || slot.ParentID != nil || slot.IsTemporary {
+				return fmt.Errorf("channel ID 0 is not a usable root for server %d (owned by server %d); back up and repair the database offline", serverID, slot.ServerID)
+			}
+			return nil
 		}
-	}
-	if rootIdx == -1 || rows[rootIdx].ID == 0 {
-		return rows // root already at 0 or no root found
-	}
-	if hasZero {
-		return rows // ID 0 already taken by another row; don't migrate
-	}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 
-	oldID := rows[rootIdx].ID
+		var roots []models.Channel
+		if err := tx.Where("server_id = ? AND parent_id IS NULL", serverID).Limit(2).Find(&roots).Error; err != nil {
+			return err
+		}
+		switch len(roots) {
+		case 0:
+			var count int64
+			if err := tx.Model(&models.Channel{}).Where("server_id = ?", serverID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != 0 {
+				return fmt.Errorf("server %d has channels but no root; back up and repair the database offline", serverID)
+			}
+			// A GORM Create treats a zero primary key as auto-assigned.
+			return tx.Exec(`INSERT INTO channels (id, server_id, parent_id, name, position, inherit_acl, links, created_at, updated_at)
+				VALUES (0, ?, NULL, 'Root', 0, 1, '[]', unixepoch(), unixepoch())`, serverID).Error
+		case 1:
+			if roots[0].IsTemporary {
+				return fmt.Errorf("server %d has a temporary root; back up and repair the database offline", serverID)
+			}
+		default:
+			return fmt.Errorf("server %d has multiple legacy roots; back up and repair the database offline", serverID)
+		}
 
-	// Use raw SQL: SQLite doesn't allow PK updates through GORM easily.
-	tx := m.db.Begin()
-	// 1. Update children pointing to old root
-	tx.Exec("UPDATE channels SET parent_id = 0 WHERE server_id = ? AND parent_id = ?", m.serverID, oldID)
-	// 2. Update ACLs and groups referencing old root
-	tx.Exec("UPDATE channel_acls SET channel_id = 0 WHERE server_id = ? AND channel_id = ?", m.serverID, oldID)
-	tx.Exec("UPDATE channel_groups SET channel_id = 0 WHERE server_id = ? AND channel_id = ?", m.serverID, oldID)
-	// 3. Change root row ID: insert new, delete old
-	tx.Exec("INSERT INTO channels (id, server_id, parent_id, name, description, position, max_users, is_temporary, inherit_acl, links, created_at, updated_at) SELECT 0, server_id, parent_id, name, description, position, max_users, is_temporary, inherit_acl, links, created_at, updated_at FROM channels WHERE id = ? AND server_id = ?", oldID, m.serverID)
-	tx.Exec("DELETE FROM channels WHERE id = ? AND server_id = ?", oldID, m.serverID)
-	if err := tx.Commit().Error; err != nil {
-		tx.Rollback()
-		return rows
-	}
-
-	// Reload from DB after migration
-	var fixed []models.Channel
-	if err := m.db.Where("server_id = ?", m.serverID).Order("position, id").Find(&fixed).Error; err != nil {
-		return rows
-	}
-	return fixed
+		oldID := roots[0].ID
+		if err := tx.Exec(`INSERT INTO channels (id, server_id, parent_id, name, description, position, max_users, is_temporary, inherit_acl, links, created_at, updated_at)
+			SELECT 0, server_id, parent_id, name, description, position, max_users, is_temporary, inherit_acl, links, created_at, updated_at FROM channels WHERE id = ? AND server_id = ?`, oldID, serverID).Error; err != nil {
+			return err
+		}
+		for _, query := range []string{
+			"UPDATE channels SET parent_id = 0 WHERE server_id = ? AND parent_id = ?",
+			"UPDATE channel_acls SET channel_id = 0 WHERE server_id = ? AND channel_id = ?",
+			"UPDATE channel_groups SET channel_id = 0 WHERE server_id = ? AND channel_id = ?",
+		} {
+			if err := tx.Exec(query, serverID, oldID).Error; err != nil {
+				return err
+			}
+		}
+		var linked []models.Channel
+		if err := tx.Where("server_id = ? AND id <> ? AND links IS NOT NULL", serverID, oldID).Find(&linked).Error; err != nil {
+			return err
+		}
+		for _, ch := range linked {
+			changed := false
+			for i, id := range ch.Links {
+				if uint(id) == oldID {
+					ch.Links[i], changed = rootChannelID, true
+				}
+			}
+			if changed {
+				if err := tx.Model(&models.Channel{}).Where("id = ? AND server_id = ?", ch.ID, serverID).UpdateColumn("links", ch.Links).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Exec("DELETE FROM channels WHERE id = ? AND server_id = ?", oldID, serverID).Error
+	})
 }
 
 func ptrToUint32(p *uint) uint32 {
@@ -189,7 +262,7 @@ func (m *Manager) GetChannel(id uint32) (*mumble.Channel, bool) {
 // unknown parent, so channels must never be announced out of order.
 //
 // A tree with no channel 0 is broken rather than merely unrooted — load and
-// fixRootID guarantee root is 0 — and is reported as empty. Guessing a root from
+// EnsureRoot guarantee root is 0 — and is reported as empty. Guessing a root from
 // ParentID == 0 would pick a direct child of root just as readily as root itself.
 func (m *Manager) GetTree() []*mumble.Channel {
 	m.mu.RLock()
@@ -257,48 +330,70 @@ func (m *Manager) GetChannelWithMeta(channelID uint32) (ch *mumble.Channel, inhe
 	return cloneChannel(n.Channel), n.InheritACL, true
 }
 
-// Create creates a new channel. Returns the channel or nil on error.
-func (m *Manager) Create(parentID uint32, name string, description string, position int32, temporary bool, maxUsers uint32) *mumble.Channel {
-	defer m.notifyAuthorizationChange()
+// PublishInheritACL applies the already committed ACL transaction to the live
+// tree. The caller owns the Core channel mutation lock and invalidates the ACL
+// evaluator as part of the same publication. No storage is touched here.
+func (m *Manager) PublishInheritACL(channelID uint32, inherit bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.tree[parentID]; !ok {
+	if n := m.tree[channelID]; n != nil && !n.IsTemporary {
+		n.InheritACL = inherit
+	}
+}
+
+// Create creates a new channel. Returns the channel or nil on error.
+func (m *Manager) Create(parentID uint32, name string, description string, position int32, temporary bool, maxUsers uint32) (created *mumble.Channel) {
+	defer func() {
+		if created != nil {
+			m.notifyAuthorizationChange()
+		}
+	}()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parent := m.tree[parentID]
+	if parent == nil || parent.IsTemporary || name == "" || siblingNamed(parent, nil, name) {
 		return nil
 	}
-	if name == "" {
-		return nil
-	}
-	row := models.Channel{
-		ServerID:    m.serverID,
-		ParentID:    ptrUint(parentID),
+	ch := &mumble.Channel{
+		ParentID:    parentID,
 		Name:        name,
 		Description: description,
 		Position:    position,
 		MaxUsers:    maxUsers,
 		IsTemporary: temporary,
+		InheritACL:  true,
 	}
-	if err := m.db.Create(&row).Error; err != nil {
+	if err := m.db.Transaction(func(tx *gorm.DB) error {
+		id, err := reserveChannelID(tx)
+		if err != nil {
+			return err
+		}
+		ch.ID = id
+		if temporary {
+			return nil // reserve the ID, but never store the channel itself
+		}
+		return oneChannelRow(tx.Create(&models.Channel{
+			ID: uint(id), ServerID: m.serverID, ParentID: ptrUint(parentID), Name: name,
+			Description: description, Position: position, MaxUsers: maxUsers, InheritACL: true,
+		}))
+	}); err != nil {
+		slog.Error("cannot create channel", "server_id", m.serverID, "error", err)
 		return nil
 	}
-	ch := &mumble.Channel{
-		ID:          uint32(row.ID),
-		ParentID:    parentID,
-		Name:        row.Name,
-		Description: row.Description,
-		Position:    row.Position,
-		MaxUsers:    row.MaxUsers,
-		IsTemporary: row.IsTemporary,
-		Links:       nil,
-		InheritACL:  row.InheritACL,
-	}
-	m.tree[ch.ID] = &channelNode{Channel: ch, Children: nil}
-	if p := m.tree[parentID]; p != nil {
-		p.Children = append(p.Children, m.tree[ch.ID])
-		sort.Slice(p.Children, func(i, j int) bool {
-			return p.Children[i].Position < p.Children[j].Position
-		})
-	}
+	n := &channelNode{Channel: ch}
+	m.tree[ch.ID] = n
+	parent.Children = append(parent.Children, n)
+	sortChildren(parent)
 	return cloneChannel(ch)
+}
+
+func siblingNamed(parent, self *channelNode, name string) bool {
+	for _, sibling := range parent.Children {
+		if sibling != self && sibling.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func ptrUint(v uint32) *uint { u := uint(v); return &u }
@@ -309,98 +404,174 @@ type UpdateOpts struct {
 	Description *string
 	Position    *int32
 	MaxUsers    *uint32
-	Temporary   *bool
-	Links       []uint32 // if non-nil, replace
+	Temporary   *bool    // validates the existing type; a channel cannot change type
+	Parent      *uint32  // root is ID 0; nil leaves the parent unchanged
+	MaxDepth    int      // positive values limit reparenting, counting root as depth 0
+	Links       []uint32 // if non-nil, replace before applying link deltas
 	LinksAdd    []uint32
 	LinksRemove []uint32
 }
 
-// Update updates channel metadata. Returns false if channel not found or update failed.
+// Update is a compatibility wrapper for Apply.
 func (m *Manager) Update(id uint32, opts UpdateOpts) bool {
-	defer m.notifyAuthorizationChange()
+	_, ok := m.Apply(id, opts)
+	return ok
+}
+
+// Apply validates and commits metadata, reparenting, and link edits together.
+// Callers authorize the complete change before calling it. It returns the IDs
+// of channels whose live link lists changed, in ascending order.
+func (m *Manager) Apply(id uint32, opts UpdateOpts) (changedLinks []uint32, ok bool) {
+	defer func() {
+		if ok {
+			m.notifyAuthorizationChange()
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n, ok := m.tree[id]
-	if !ok {
+	n := m.tree[id]
+	if n == nil || (opts.Temporary != nil && *opts.Temporary != n.IsTemporary) {
+		return nil, false
+	}
+
+	next := *n.Channel
+	fields := make(map[string]any)
+	if opts.Name != nil {
+		if *opts.Name == "" {
+			return nil, false
+		}
+		next.Name = *opts.Name
+		if next.Name != n.Name {
+			fields["name"] = next.Name
+		}
+	}
+	if opts.Description != nil && *opts.Description != n.Description {
+		next.Description = *opts.Description
+		fields["description"] = next.Description
+	}
+	if opts.Position != nil && *opts.Position != n.Position {
+		next.Position = *opts.Position
+		fields["position"] = next.Position
+	}
+	if opts.MaxUsers != nil && *opts.MaxUsers != n.MaxUsers {
+		next.MaxUsers = *opts.MaxUsers
+		fields["max_users"] = next.MaxUsers
+	}
+	if opts.Parent != nil {
+		if id == rootChannelID {
+			return nil, false
+		}
+		next.ParentID = *opts.Parent
+	}
+	moved := next.ParentID != n.ParentID
+	parent := m.tree[next.ParentID]
+	if moved {
+		if !m.canReparent(n, parent, opts.MaxDepth) {
+			return nil, false
+		}
+		fields["parent_id"] = next.ParentID
+	}
+	if id != rootChannelID && (moved || next.Name != n.Name) && siblingNamed(parent, n, next.Name) {
+		return nil, false
+	}
+	links, valid := m.planLinkChange(id, opts)
+	if !valid {
+		return nil, false
+	}
+	storedLinks := m.planStoredLinks(id, links)
+	if n.IsTemporary {
+		fields = nil
+	}
+	if err := m.persistMutation(id, fields, storedLinks, false); err != nil {
+		slog.Error("cannot update channel", "channel_id", id, "error", err)
+		return nil, false
+	}
+
+	oldParent, oldPosition := n.ParentID, n.Position
+	*n.Channel = next
+	if moved {
+		detachChild(m.tree[oldParent], n)
+		parent.Children = append(parent.Children, n)
+	}
+	if id != rootChannelID && (moved || next.Position != oldPosition) {
+		sortChildren(parent)
+	}
+	return m.publishLinks(links, storedLinks), true
+}
+
+// canReparent checks the new ancestor chain and the resulting depth of the
+// entire subtree, not just the moved channel. The manager lock is held.
+func (m *Manager) canReparent(n, parent *channelNode, maxDepth int) bool {
+	if parent == nil || parent.IsTemporary {
 		return false
 	}
-	updates := map[string]interface{}{}
-	if opts.Name != nil {
-		n.Name = *opts.Name
-		updates["name"] = *opts.Name
-	}
-	if opts.Description != nil {
-		n.Description = *opts.Description
-		updates["description"] = *opts.Description
-	}
-	if opts.Position != nil {
-		n.Position = *opts.Position
-		updates["position"] = *opts.Position
-	}
-	if opts.MaxUsers != nil {
-		n.MaxUsers = *opts.MaxUsers
-		updates["max_users"] = *opts.MaxUsers
-	}
-	if opts.Temporary != nil {
-		n.IsTemporary = *opts.Temporary
-		updates["is_temporary"] = *opts.Temporary
-	}
-	if opts.Links != nil {
-		n.Links = opts.Links
-		updates["links"] = models.Uint32Slice(opts.Links)
-	} else if len(opts.LinksAdd) > 0 || len(opts.LinksRemove) > 0 {
-		links := make(map[uint32]bool)
-		for _, id := range n.Links {
-			links[id] = true
+	depth := 1
+	for p := parent; ; p = m.tree[p.ParentID] {
+		if p == n {
+			return false
 		}
-		for _, id := range opts.LinksRemove {
-			delete(links, id)
+		if p.ID == rootChannelID {
+			break
 		}
-		for _, id := range opts.LinksAdd {
-			links[id] = true
-		}
-		n.Links = nil
-		for id := range links {
-			n.Links = append(n.Links, id)
-		}
-		updates["links"] = models.Uint32Slice(n.Links)
+		depth++
 	}
-	if len(updates) > 0 {
-		if err := m.db.Model(&models.Channel{}).Where("id = ? AND server_id = ?", id, m.serverID).Updates(updates).Error; err != nil {
+	return maxDepth <= 0 || subtreeFits(n, maxDepth-depth)
+}
+
+func subtreeFits(n *channelNode, remaining int) bool {
+	if remaining < 0 {
+		return false
+	}
+	for _, child := range n.Children {
+		if !subtreeFits(child, remaining-1) {
 			return false
 		}
 	}
 	return true
 }
 
-// Remove removes a channel. Returns false if channel not found, is root, or has children.
+func detachChild(parent, child *channelNode) {
+	if i := slices.Index(parent.Children, child); i >= 0 {
+		parent.Children = slices.Delete(parent.Children, i, i+1)
+	}
+}
+
+// Remove removes a non-root leaf. Call RemoveWithLinks if peers need notifications.
 func (m *Manager) Remove(id uint32) bool {
-	defer m.notifyAuthorizationChange()
+	_, ok := m.RemoveWithLinks(id)
+	return ok
+}
+
+// RemoveWithLinks removes a non-root leaf and all its backlinks atomically.
+// The result lists surviving channels whose runtime links changed.
+func (m *Manager) RemoveWithLinks(id uint32) (changedLinks []uint32, ok bool) {
+	defer func() {
+		if ok {
+			m.notifyAuthorizationChange()
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if id == 0 {
-		return false
+	return m.removeLocked(id)
+}
+
+func (m *Manager) removeLocked(id uint32) ([]uint32, bool) {
+	n := m.tree[id]
+	if id == rootChannelID || n == nil || len(n.Children) > 0 {
+		return nil, false
 	}
-	n, ok := m.tree[id]
-	if !ok {
-		return false
+	links := m.replaceLinks(id, nil)
+	storedLinks := m.planStoredLinks(id, links)
+	if err := m.persistMutation(id, nil, storedLinks, !n.IsTemporary); err != nil {
+		slog.Error("cannot remove channel", "channel_id", id, "error", err)
+		return nil, false
 	}
-	if len(n.Children) > 0 {
-		return false
-	}
-	if err := m.db.Where("id = ? AND server_id = ?", id, m.serverID).Delete(&models.Channel{}).Error; err != nil {
-		return false
-	}
+	delete(links, id)
+	delete(storedLinks, id)
+	changed := m.publishLinks(links, storedLinks)
+	detachChild(m.tree[n.ParentID], n)
 	delete(m.tree, id)
-	if p := m.tree[n.ParentID]; p != nil {
-		for i, c := range p.Children {
-			if c.ID == id {
-				p.Children = append(p.Children[:i], p.Children[i+1:]...)
-				break
-			}
-		}
-	}
-	return true
+	return changed, true
 }
 
 // LinkedChannelIDs returns the channel ID and its linked channel IDs.
@@ -421,148 +592,125 @@ func (m *Manager) LinkedChannelIDs(channelID uint32) []uint32 {
 	return out
 }
 
-// ConnectedChannelIDs returns the complete linked-channel component containing
-// channelID. Links are interpreted as undirected here so a legacy one-sided
-// database row cannot make voice routing depend on the direction of traversal.
-// The result is sorted and is always a private slice.
+// ConnectedChannelIDs returns a sorted snapshot of the complete undirected
+// linked-channel component containing channelID.
 func (m *Manager) ConnectedChannelIDs(channelID uint32) []uint32 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if _, ok := m.tree[channelID]; !ok {
 		return nil
 	}
-	adjacent := make(map[uint32][]uint32, len(m.tree))
-	for id, node := range m.tree {
-		for _, linkedID := range node.Links {
-			if linkedID == id || m.tree[linkedID] == nil {
-				continue
-			}
-			adjacent[id] = append(adjacent[id], linkedID)
-			adjacent[linkedID] = append(adjacent[linkedID], id)
-		}
-	}
 	seen := map[uint32]bool{channelID: true}
 	queue := []uint32{channelID}
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		for _, linkedID := range adjacent[id] {
+	for i := 0; i < len(queue); i++ {
+		for _, linkedID := range m.tree[queue[i]].Links {
 			if !seen[linkedID] {
 				seen[linkedID] = true
 				queue = append(queue, linkedID)
 			}
 		}
 	}
-	out := make([]uint32, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	slices.Sort(queue)
+	return queue
 }
 
-// UpdateLinks replaces channelID's direct links and keeps every affected edge
-// bidirectional in both memory and the database. Callers must authorize each
-// addition or removal before calling it. On failure no in-memory state changes.
-func (m *Manager) UpdateLinks(channelID uint32, desired []uint32) (changed []uint32, ok bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	node := m.tree[channelID]
-	if node == nil {
-		return nil, false
+// UpdateLinks replaces channelID's direct links. Nil clears all links.
+func (m *Manager) UpdateLinks(channelID uint32, desired []uint32) ([]uint32, bool) {
+	if desired == nil {
+		desired = []uint32{}
 	}
-	desiredSet := make(map[uint32]bool, len(desired))
-	for _, linkedID := range desired {
-		if linkedID == channelID || m.tree[linkedID] == nil {
-			return nil, false
-		}
-		desiredSet[linkedID] = true
-	}
-	oldSet := make(map[uint32]bool, len(node.Links))
-	for _, linkedID := range node.Links {
-		if linkedID != channelID && m.tree[linkedID] != nil {
-			oldSet[linkedID] = true
-		}
-	}
-	changedSet := map[uint32]bool{channelID: true}
-	for id := range oldSet {
-		changedSet[id] = true
-	}
-	for id := range desiredSet {
-		changedSet[id] = true
-	}
-	// Include stale inbound edges as well. This repairs legacy one-sided rows
-	// whenever this channel's links are next updated.
-	for id, candidate := range m.tree {
-		for _, linkedID := range candidate.Links {
-			if linkedID == channelID {
-				changedSet[id] = true
-				break
-			}
-		}
-	}
-	stable := len(oldSet) == len(desiredSet)
-	for id := range oldSet {
-		stable = stable && desiredSet[id]
-	}
-	for id, candidate := range m.tree {
-		if id == channelID {
-			continue
-		}
-		hasInbound := false
-		for _, linkedID := range candidate.Links {
-			if linkedID == channelID {
-				hasInbound = true
-				break
-			}
-		}
-		if hasInbound != desiredSet[id] {
-			stable = false
-			break
-		}
-	}
-	if stable {
+	return m.Apply(channelID, UpdateOpts{Links: desired})
+}
+
+func (m *Manager) planLinkChange(id uint32, opts UpdateOpts) (map[uint32][]uint32, bool) {
+	if opts.Links == nil && len(opts.LinksAdd) == 0 && len(opts.LinksRemove) == 0 {
 		return nil, true
 	}
-
-	updated := make(map[uint32][]uint32, len(changedSet))
-	for id := range changedSet {
-		links := make(map[uint32]bool)
-		for _, linkedID := range m.tree[id].Links {
-			if linkedID != id && m.tree[linkedID] != nil {
-				links[linkedID] = true
-			}
+	links := make(map[uint32]bool)
+	if opts.Links == nil {
+		for _, peer := range m.tree[id].Links {
+			links[peer] = true
 		}
-		if id == channelID {
-			links = desiredSet
-		} else {
-			delete(links, channelID)
-			if desiredSet[id] {
-				links[channelID] = true
+	}
+	for _, add := range [][]uint32{opts.Links, opts.LinksAdd} {
+		for _, peer := range add {
+			if peer == id || m.tree[peer] == nil {
+				return nil, false
 			}
+			links[peer] = true
 		}
-		updated[id] = sortedLinkIDs(links)
 	}
-	tx := m.db.Begin()
-	if tx.Error != nil {
-		return nil, false
-	}
-	for id, links := range updated {
-		if err := tx.Model(&models.Channel{}).Where("id = ? AND server_id = ?", id, m.serverID).
-			Update("links", models.Uint32Slice(links)).Error; err != nil {
-			tx.Rollback()
+	for _, peer := range opts.LinksRemove {
+		if peer == id || m.tree[peer] == nil {
 			return nil, false
 		}
+		delete(links, peer)
 	}
-	if err := tx.Commit().Error; err != nil {
-		return nil, false
+	return m.replaceLinks(id, links), true
+}
+
+// replaceLinks plans changes at all affected endpoints without mutating them.
+func (m *Manager) replaceLinks(id uint32, desired map[uint32]bool) map[uint32][]uint32 {
+	updated := map[uint32][]uint32{id: sortedLinkIDs(desired)}
+	peers := make(map[uint32]bool)
+	for _, peer := range m.tree[id].Links {
+		peers[peer] = true
 	}
-	for id, links := range updated {
-		m.tree[id].Links = links
-		changed = append(changed, id)
+	for peer := range desired {
+		peers[peer] = true
 	}
-	sort.Slice(changed, func(i, j int) bool { return changed[i] < changed[j] })
-	return changed, true
+	for peer := range peers {
+		links := make(map[uint32]bool)
+		for _, neighbor := range m.tree[peer].Links {
+			if neighbor != id {
+				links[neighbor] = true
+			}
+		}
+		if desired[peer] {
+			links[id] = true
+		}
+		updated[peer] = sortedLinkIDs(links)
+	}
+	return updated
+}
+
+func (m *Manager) planStoredLinks(id uint32, links map[uint32][]uint32) map[uint32][]uint32 {
+	if len(links) == 0 || m.tree[id].IsTemporary {
+		return nil
+	}
+	updated := make(map[uint32][]uint32)
+	for endpoint, peers := range links {
+		n := m.tree[endpoint]
+		if n.IsTemporary {
+			continue
+		}
+		var stored []uint32
+		for _, peer := range peers {
+			if !m.tree[peer].IsTemporary {
+				stored = append(stored, peer)
+			}
+		}
+		if !slices.Equal(stored, n.storedLinks) {
+			updated[endpoint] = stored
+		}
+	}
+	return updated
+}
+
+func (m *Manager) publishLinks(links, storedLinks map[uint32][]uint32) []uint32 {
+	for id, stored := range storedLinks {
+		m.tree[id].storedLinks = stored
+	}
+	var changed []uint32
+	for id, peers := range links {
+		n := m.tree[id]
+		if !slices.Equal(n.Links, peers) {
+			n.Links = peers
+			changed = append(changed, id)
+		}
+	}
+	slices.Sort(changed)
+	return changed
 }
 
 func sortedLinkIDs(set map[uint32]bool) []uint32 {
@@ -592,37 +740,15 @@ func (m *Manager) SubtreeIDs(id uint32) []uint32 {
 	return out
 }
 
-// CleanEmptyTempChannels removes temporary channels that have no users and no children.
-// hasUsers returns true if the channel has any users.
+// CleanEmptyTempChannels removes unused temporary channels without broadcasts.
+// Runtime callers can use RemoveWithLinks to notify other clients of changes.
 func (m *Manager) CleanEmptyTempChannels(hasUsers func(channelID uint32) bool) {
 	defer m.notifyAuthorizationChange()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	removed := true
-	for removed {
-		removed = false
-		for id, n := range m.tree {
-			if id == 0 || !n.IsTemporary || len(n.Children) > 0 {
-				continue
-			}
-			if hasUsers(id) {
-				continue
-			}
-			parentID := n.ParentID
-			if err := m.db.Where("id = ? AND server_id = ?", id, m.serverID).Delete(&models.Channel{}).Error; err != nil {
-				continue
-			}
-			delete(m.tree, id)
-			if p := m.tree[parentID]; p != nil {
-				for i, ch := range p.Children {
-					if ch.ID == id {
-						p.Children = append(p.Children[:i], p.Children[i+1:]...)
-						break
-					}
-				}
-			}
-			removed = true
-			break
+	for id, n := range m.tree {
+		if n.IsTemporary && !hasUsers(id) {
+			m.removeLocked(id)
 		}
 	}
 }

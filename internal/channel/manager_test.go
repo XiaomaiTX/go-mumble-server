@@ -134,18 +134,21 @@ func TestGetChannel_ReturnsACopy(t *testing.T) {
 }
 
 func TestConnectedChannelIDs_TraversesUndirectedLegacyLinks(t *testing.T) {
-	m := NewManager(newTestDB(t), 1)
+	db := newTestDB(t)
+	m := NewManager(db, 1)
 	a := m.Create(m.RootID(), "a", "", 0, false, 0)
 	b := m.Create(m.RootID(), "b", "", 0, false, 0)
 	c := m.Create(m.RootID(), "c", "", 0, false, 0)
 	if a == nil || b == nil || c == nil {
 		t.Fatal("create channels")
 	}
-	// Simulate a database written by the old one-sided implementation.
-	if !m.Update(a.ID, UpdateOpts{Links: []uint32{b.ID}}) ||
-		!m.Update(b.ID, UpdateOpts{Links: []uint32{c.ID}}) {
-		t.Fatal("seed legacy links")
+	// Bypass the manager to seed the asymmetric representation written by old versions.
+	for _, pair := range [][2]uint32{{a.ID, b.ID}, {b.ID, c.ID}} {
+		if err := db.Exec("UPDATE channels SET links = json_array(?) WHERE id = ?", pair[1], pair[0]).Error; err != nil {
+			t.Fatalf("seed legacy links: %v", err)
+		}
 	}
+	m.Reload()
 	for _, start := range []uint32{a.ID, b.ID, c.ID} {
 		got := m.ConnectedChannelIDs(start)
 		want := []uint32{a.ID, b.ID, c.ID}
