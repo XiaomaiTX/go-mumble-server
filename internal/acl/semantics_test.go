@@ -189,7 +189,7 @@ func TestMurmurSelectorMatrix(t *testing.T) {
 		{"sub", other.ID, other.ID, false}, {"!sub", other.ID, other.ID, true},
 	} {
 		t.Run(tc.spec+fmt.Sprint(tc.target, tc.definition), func(t *testing.T) {
-			got, err := e.matchSelector(parseSelector(tc.spec), u.UserID, tc.target, tc.definition, &u)
+			got, err := e.matchSelector(e.db, parseSelector(tc.spec), u.UserID, tc.target, tc.definition, &u)
 			if err != nil || got != tc.want {
 				t.Fatalf("got=%v err=%v want=%v", got, err, tc.want)
 			}
@@ -223,7 +223,7 @@ func TestProjectStoredSelectorCompatibility(t *testing.T) {
 		{models.ChannelACL{GroupName: "!", Invert: true}, false},
 	} {
 		tc.row.ChannelID = uint(root)
-		got, err := e.entryMatches(tc.row, 7, child.ID, &u)
+		got, err := e.entryMatches(e.db, tc.row, 7, child.ID, &u)
 		if err != nil || got != tc.want {
 			t.Fatalf("row=%+v got=%v err=%v", tc.row, got, err)
 		}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/dchote/go-mumble-server/internal/database/models"
 	"github.com/dchote/go-mumble-server/pkg/mumble"
+	"gorm.io/gorm"
 )
 
 type selector struct {
@@ -36,7 +37,7 @@ func parseSelector(name string) selector {
 	}
 	return s
 }
-func (e *Evaluator) entryMatches(row models.ChannelACL, id, target uint32, u *mumble.User) (bool, error) {
+func (e *Evaluator) entryMatches(db *gorm.DB, row models.ChannelACL, id, target uint32, u *mumble.User) (bool, error) {
 	if row.UserID != nil {
 		// 匿名 ID 0 不能匹配注册账号；保留 API synthetic ID 的历史位表示。
 		match := id != 0 && *row.UserID != -1 && uint32(*row.UserID) == id
@@ -51,7 +52,7 @@ func (e *Evaluator) entryMatches(row models.ChannelACL, id, target uint32, u *mu
 	}
 	s.here = s.here || row.EvalHere
 	s.invert = s.invert || row.Invert
-	return e.matchSelector(s, id, target, uint32(row.ChannelID), u)
+	return e.matchSelector(db, s, id, target, uint32(row.ChannelID), u)
 }
 func (e *Evaluator) userHasToken(u *mumble.User, token string) bool {
 	if u == nil || token == "" {
@@ -64,7 +65,7 @@ func (e *Evaluator) userHasToken(u *mumble.User, token string) bool {
 	}
 	return false
 }
-func (e *Evaluator) matchSelector(s selector, id, target, definition uint32, u *mumble.User) (bool, error) {
+func (e *Evaluator) matchSelector(db *gorm.DB, s selector, id, target, definition uint32, u *mumble.User) (bool, error) {
 	if s.name == "" {
 		return false, nil
 	}
@@ -96,13 +97,13 @@ func (e *Evaluator) matchSelector(s selector, id, target, definition uint32, u *
 			match = true
 		} else if s.name == "admin" && IsAPIUserID(id) {
 			var err error
-			match, err = e.apiAdmin(id)
+			match, err = apiAdmin(db, id)
 			if err != nil {
 				return false, err
 			}
 		} else {
 			var err error
-			match, err = e.storedGroup(id, s.name, context, u)
+			match, err = e.storedGroup(db, id, s.name, context, u)
 			if err != nil {
 				return false, err
 			}
@@ -157,7 +158,7 @@ func (e *Evaluator) matchSub(name string, target, context uint32, u *mumble.User
 	return depth >= required+values[1] && depth <= required+values[2]
 }
 
-func (e *Evaluator) storedGroup(id uint32, name string, context uint32, u *mumble.User) (bool, error) {
+func (e *Evaluator) storedGroup(db *gorm.DB, id uint32, name string, context uint32, u *mumble.User) (bool, error) {
 	chain := e.chans.AncestorChain(context)
 	if len(chain) == 0 || chain[len(chain)-1] != e.chans.RootID() {
 		return false, fmt.Errorf("Group 频道路径无效")
@@ -165,7 +166,7 @@ func (e *Evaluator) storedGroup(id uint32, name string, context uint32, u *mumbl
 	var stack []models.ChannelGroup
 	for _, cid := range chain {
 		var rows []models.ChannelGroup
-		if err := e.db.Where("server_id = ? AND channel_id = ? AND name = ?", e.chans.ServerID(), cid, name).Order("id").Find(&rows).Error; err != nil {
+		if err := db.Where("server_id = ? AND channel_id = ? AND name = ?", e.chans.ServerID(), cid, name).Order("id").Find(&rows).Error; err != nil {
 			return false, err
 		}
 		var g models.ChannelGroup
@@ -203,10 +204,12 @@ func (e *Evaluator) storedGroup(id uint32, name string, context uint32, u *mumbl
 
 // InGroup 与 ACL 共用解析规则；传入的用户值必须是调用方持有的快照。
 func (e *Evaluator) InGroup(u mumble.User, channelID uint32, group string) bool {
+	e.policyMu.RLock()
+	defer e.policyMu.RUnlock()
 	if _, ok := e.chans.GetChannel(channelID); !ok {
 		return false
 	}
-	match, err := e.matchSelector(parseSelector(group), u.UserID, channelID, channelID, &u)
+	match, err := e.matchSelector(e.db, parseSelector(group), u.UserID, channelID, channelID, &u)
 	if err != nil {
 		slog.Warn("Group 计算失败，拒绝匹配", "channel_id", channelID, "error", err)
 		return false

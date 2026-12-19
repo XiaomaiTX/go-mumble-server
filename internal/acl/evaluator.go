@@ -33,6 +33,7 @@ func SubjectOf(u mumble.User) Subject {
 func SubjectForUserID(id uint32) Subject { return Subject{UserID: id} }
 
 type Evaluator struct {
+	policyMu   sync.RWMutex // SQLite and the published channel inheritance change together
 	mu         sync.RWMutex
 	db         *gorm.DB
 	chans      *channel.Manager
@@ -40,6 +41,7 @@ type Evaluator struct {
 	cache      map[cacheKey]uint32
 	generation uint64
 	temporary  map[groupKey]temporaryMembers
+	owners     map[uint32]TemporaryOwner
 }
 type cacheKey struct {
 	subject   Subject
@@ -63,6 +65,11 @@ func NewEvaluator(db *gorm.DB, chans *channel.Manager, users *user.Manager) *Eva
 		for key := range e.temporary {
 			if _, ok := chans.GetChannel(key.channelID); !ok {
 				delete(e.temporary, key)
+			}
+		}
+		for id := range e.owners {
+			if ch, ok := chans.GetChannel(id); !ok || !ch.IsTemporary {
+				delete(e.owners, id)
 			}
 		}
 		e.invalidateLocked()
@@ -94,6 +101,8 @@ func (e *Evaluator) EnterRestrictedChannels() (map[uint32]bool, error) {
 	if e == nil || e.db == nil || e.chans == nil {
 		return restricted, nil
 	}
+	e.policyMu.RLock()
+	defer e.policyMu.RUnlock()
 	var rows []models.ChannelACL
 	if err := e.db.Select("channel_id", "deny").Where("server_id = ?", e.chans.ServerID()).Find(&rows).Error; err != nil {
 		return nil, err
@@ -107,6 +116,8 @@ func (e *Evaluator) EnterRestrictedChannels() (map[uint32]bool, error) {
 }
 
 func (e *Evaluator) permissions(subject Subject, channelID uint32, cached bool) uint32 {
+	e.policyMu.RLock()
+	defer e.policyMu.RUnlock()
 	// API 角色来自数据库：不缓存该扩展，直接撤权也不会留下旧权限。
 	cached = cached && !IsAPIUserID(subject.UserID)
 	for {
@@ -139,7 +150,7 @@ func (e *Evaluator) permissions(subject Subject, channelID uint32, cached bool) 
 				return p
 			}
 		}
-		p, err := e.evaluate(subject, channelID, u)
+		p, err := e.evaluate(e.db, subject, channelID, u, nil)
 		if err != nil {
 			slog.Warn("ACL 计算失败，拒绝授权", "channel_id", channelID, "error", err)
 			return 0
@@ -158,14 +169,14 @@ func (e *Evaluator) permissions(subject Subject, channelID uint32, cached bool) 
 }
 
 // evaluate 对照 Murmur v1.5.915 ACL.cpp；不能通过截断祖先链实现 InheritACL。
-func (e *Evaluator) evaluate(subject Subject, target uint32, u *mumble.User) (uint32, error) {
+func (e *Evaluator) evaluate(db *gorm.DB, subject Subject, target uint32, u *mumble.User, inheritance *candidateInheritance) (uint32, error) {
 	chain := e.chans.AncestorChain(target)
 	if len(chain) == 0 || chain[len(chain)-1] != e.chans.RootID() {
 		return 0, fmt.Errorf("频道路径不存在或不完整")
 	}
 	def := uint32(DefaultPermissions)
 	if IsAPIUserID(subject.UserID) {
-		admin, err := e.apiAdmin(subject.UserID)
+		admin, err := apiAdmin(db, subject.UserID)
 		if err != nil {
 			return 0, err
 		}
@@ -181,15 +192,18 @@ func (e *Evaluator) evaluate(subject Subject, target uint32, u *mumble.User) (ui
 		if !ok {
 			return 0, fmt.Errorf("频道已删除")
 		}
+		if inheritance != nil && inheritance.channelID == cid {
+			inherit = inheritance.value
+		}
 		if !inherit {
 			granted = def
 		}
 		var rows []models.ChannelACL
-		if err := e.db.Where("server_id = ? AND channel_id = ?", e.chans.ServerID(), cid).Order("priority, id").Find(&rows).Error; err != nil {
+		if err := db.Where("server_id = ? AND channel_id = ?", e.chans.ServerID(), cid).Order("priority, id").Find(&rows).Error; err != nil {
 			return 0, err
 		}
 		for _, row := range rows {
-			match, err := e.entryMatches(row, subject.UserID, target, u)
+			match, err := e.entryMatches(db, row, subject.UserID, target, u)
 			if err != nil {
 				return 0, err
 			}
@@ -223,6 +237,11 @@ func (e *Evaluator) evaluate(subject Subject, target uint32, u *mumble.User) (ui
 				granted &^= row.Deny
 			}
 		}
+		if cid == target && e.isTemporaryOwner(cid, u) {
+			// This is a local final rule, not an override of ancestor traversal.
+			granted |= uint32(mumble.PermissionWrite | mumble.PermissionTraverse)
+			traverse, write = true, true
+		}
 		if !traverse && !write {
 			return 0, nil
 		}
@@ -248,9 +267,9 @@ func (e *Evaluator) resolveUser(subject Subject) (*mumble.User, error) {
 	}
 	return nil, fmt.Errorf("会话不存在或已复用")
 }
-func (e *Evaluator) apiAdmin(id uint32) (bool, error) {
+func apiAdmin(db *gorm.DB, id uint32) (bool, error) {
 	var account models.User
-	err := e.db.Where("id = ?", APIUserIDToDBID(id)).First(&account).Error
+	err := db.Where("id = ?", APIUserIDToDBID(id)).First(&account).Error
 	if err == gorm.ErrRecordNotFound {
 		return false, nil
 	}

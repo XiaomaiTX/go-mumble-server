@@ -1,6 +1,7 @@
 package acl
 
 import (
+	"context"
 	"time"
 
 	"github.com/dchote/go-mumble-server/internal/database/models"
@@ -50,8 +51,19 @@ func CreateGroup(db *gorm.DB, row *models.ChannelGroup) error {
 	}).Error
 }
 
-// EnsureDefaultRootACLs seeds default ACLs and groups for the root channel if none exist.
+// EnsureDefaultRootACLs performs the legacy bootstrap once. The durable
+// marker distinguishes a later deliberate empty set from an uninitialized DB.
 func EnsureDefaultRootACLs(db *gorm.DB, serverID uint) error {
+	return quietACLDB(context.Background(), db).Transaction(func(tx *gorm.DB) error {
+		first, err := markRootACLInitialized(tx, serverID)
+		if err != nil || !first {
+			return err
+		}
+		return seedRootACLs(tx, serverID)
+	})
+}
+
+func seedRootACLs(db *gorm.DB, serverID uint) error {
 	var count int64
 	if err := db.Model(&models.ChannelACL{}).Where("server_id = ? AND channel_id = 0", serverID).Count(&count).Error; err != nil {
 		return err
@@ -59,12 +71,12 @@ func EnsureDefaultRootACLs(db *gorm.DB, serverID uint) error {
 	if count > 0 {
 		return nil
 	}
-	// Create default groups
-	groups := []models.ChannelGroup{
-		{ServerID: serverID, ChannelID: 0, Name: "admin", Inherit: true, Inheritable: true},
+	if err := db.Model(&models.ChannelGroup{}).Where("server_id = ? AND channel_id = 0 AND name = ?", serverID, "admin").Count(&count).Error; err != nil {
+		return err
 	}
-	for _, g := range groups {
-		if err := CreateGroup(db, &g); err != nil {
+	if count == 0 {
+		group := models.ChannelGroup{ServerID: serverID, ChannelID: 0, Name: "admin", Inherit: true, Inheritable: true}
+		if err := CreateGroup(db, &group); err != nil {
 			return err
 		}
 	}

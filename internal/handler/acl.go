@@ -1,20 +1,32 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/dchote/go-mumble-server/internal/acl"
+	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/database/models"
+	"github.com/dchote/go-mumble-server/internal/httputil"
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
 )
 
+// ChannelACLService serializes REST changes against the live Core tree and
+// native editor. A DB-only router may omit it for offline use.
+type ChannelACLService interface {
+	ReadChannelACL(context.Context, uint, uint32) (acl.LocalChannelACL, error)
+	ReplaceChannelACL(context.Context, uint, uint32, acl.ChannelACLUpdate) error
+}
+
 // ACLHandler handles ACL and group REST endpoints.
 type ACLHandler struct {
 	db          *gorm.DB
-	OnACLChange func(serverID uint) // called after PUT to invalidate cache
+	CoreACL     ChannelACLService
+	OnACLChange func(serverID uint) // fallback notification if CoreACL is absent
 }
 
 // NewACLHandler creates an ACLHandler.
@@ -24,8 +36,9 @@ func NewACLHandler(db *gorm.DB, onACLChange func(serverID uint)) *ACLHandler {
 
 // ACLResponse is the GET response for channel ACL.
 type ACLResponse struct {
-	Groups []ACLGroupResp `json:"groups"`
-	ACLs   []ACLEntryResp `json:"acls"`
+	InheritACLs bool           `json:"inherit_acls"`
+	Groups      []ACLGroupResp `json:"groups"`
+	ACLs        []ACLEntryResp `json:"acls"`
 }
 
 type ACLGroupResp struct {
@@ -65,25 +78,25 @@ func (h *ACLHandler) Get(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid channel id"}`, http.StatusBadRequest)
 		return
 	}
-	var groups []models.ChannelGroup
-	if err := h.db.Where("server_id = ? AND channel_id = ?", serverID, channelID).Find(&groups).Error; err != nil {
-		http.Error(w, `{"error":"failed to load groups"}`, http.StatusInternalServerError)
+	var view acl.LocalChannelACL
+	if h.CoreACL != nil {
+		view, err = h.CoreACL.ReadChannelACL(r.Context(), uint(serverID), uint32(channelID))
+	} else {
+		view, err = acl.ReadChannelACL(r.Context(), h.db, uint(serverID), uint32(channelID))
+	}
+	if err != nil {
+		writeChannelACLError(w, err, "failed to load ACL")
 		return
 	}
-	var acls []models.ChannelACL
-	if err := h.db.Where("server_id = ? AND channel_id = ?", serverID, channelID).Order("priority, id").Find(&acls).Error; err != nil {
-		http.Error(w, `{"error":"failed to load ACLs"}`, http.StatusInternalServerError)
-		return
-	}
-	gr := make([]ACLGroupResp, 0, len(groups))
-	for _, g := range groups {
+	gr := make([]ACLGroupResp, 0, len(view.Groups))
+	for _, g := range view.Groups {
 		gr = append(gr, ACLGroupResp{
 			ID: g.ID, Name: g.Name, Inherit: g.Inherit, Inheritable: g.Inheritable,
 			AddUserIDs: g.AddUserIDs, RemoveUserIDs: g.RemoveUserIDs,
 		})
 	}
-	ar := make([]ACLEntryResp, 0, len(acls))
-	for _, a := range acls {
+	ar := make([]ACLEntryResp, 0, len(view.ACLs))
+	for _, a := range view.ACLs {
 		ar = append(ar, ACLEntryResp{
 			ID: a.ID, Priority: a.Priority, ApplyHere: a.ApplyHere, ApplySubs: a.ApplySubs,
 			UserID: a.UserID, GroupName: a.GroupName, AccessToken: a.AccessToken,
@@ -91,7 +104,7 @@ func (h *ACLHandler) Get(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ACLResponse{Groups: gr, ACLs: ar})
+	json.NewEncoder(w).Encode(ACLResponse{InheritACLs: view.InheritACLs, Groups: gr, ACLs: ar})
 }
 
 // Put replaces ACL and groups for a channel.
@@ -109,7 +122,8 @@ func (h *ACLHandler) Put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Groups []struct {
+		InheritACLs *bool `json:"inherit_acls"`
+		Groups      []struct {
 			Name          string   `json:"name"`
 			Inherit       bool     `json:"inherit"`
 			Inheritable   bool     `json:"inheritable"`
@@ -133,56 +147,39 @@ func (h *ACLHandler) Put(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("server_id = ? AND channel_id = ?", serverID, channelID).Delete(&models.ChannelGroup{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("server_id = ? AND channel_id = ?", serverID, channelID).Delete(&models.ChannelACL{}).Error; err != nil {
-			return err
-		}
-		for _, g := range body.Groups {
-			if g.Name == "" {
-				continue
-			}
-			row := models.ChannelGroup{
-				ServerID:      uint(serverID),
-				ChannelID:     uint(channelID),
-				Name:          g.Name,
-				Inherit:       g.Inherit,
-				Inheritable:   g.Inheritable,
-				AddUserIDs:    models.Uint32Slice(g.AddUserIDs),
-				RemoveUserIDs: models.Uint32Slice(g.RemoveUserIDs),
-			}
-			if err := acl.CreateGroup(tx, &row); err != nil {
-				return err
-			}
-		}
-		for _, a := range body.ACLs {
-			row := models.ChannelACL{
-				ServerID:    uint(serverID),
-				ChannelID:   uint(channelID),
-				Priority:    a.Priority,
-				ApplyHere:   a.ApplyHere,
-				ApplySubs:   a.ApplySubs,
-				UserID:      a.UserID,
-				GroupName:   a.GroupName,
-				AccessToken: a.AccessToken,
-				EvalHere:    a.EvalHere,
-				Invert:      a.Invert,
-				Grant:       a.Grant,
-				Deny:        a.Deny,
-			}
-			if err := acl.CreateACL(tx, &row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		http.Error(w, `{"error":"failed to save ACL"}`, http.StatusInternalServerError)
+	update := acl.ChannelACLUpdate{InheritACLs: body.InheritACLs}
+	for _, g := range body.Groups {
+		update.Groups = append(update.Groups, models.ChannelGroup{Name: g.Name, Inherit: g.Inherit, Inheritable: g.Inheritable,
+			AddUserIDs: g.AddUserIDs, RemoveUserIDs: g.RemoveUserIDs})
+	}
+	for _, a := range body.ACLs {
+		update.ACLs = append(update.ACLs, models.ChannelACL{Priority: a.Priority, ApplyHere: a.ApplyHere, ApplySubs: a.ApplySubs,
+			UserID: a.UserID, GroupName: a.GroupName, AccessToken: a.AccessToken, EvalHere: a.EvalHere, Invert: a.Invert, Grant: a.Grant, Deny: a.Deny})
+	}
+	if h.CoreACL != nil {
+		err = h.CoreACL.ReplaceChannelACL(r.Context(), uint(serverID), uint32(channelID), update)
+	} else {
+		err = acl.ReplaceChannelACL(r.Context(), h.db, uint(serverID), uint32(channelID), update, nil)
+	}
+	if err != nil {
+		writeChannelACLError(w, err, "failed to save ACL")
 		return
 	}
-	if h.OnACLChange != nil {
+	if h.CoreACL == nil && h.OnACLChange != nil {
 		h.OnACLChange(uint(serverID))
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeChannelACLError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, acl.ErrChannelNotFound):
+		httputil.WriteError(w, http.StatusNotFound, "channel not found", "channel_not_found", nil)
+	case errors.Is(err, acl.ErrTemporaryChannelACL):
+		httputil.WriteError(w, http.StatusConflict, "temporary channel ACLs are read-only", "temporary_channel_acl_readonly", nil)
+	case errors.Is(err, database.ErrRegisteredUserStoreBusy):
+		writeRegisteredUserStoreError(w, err, fallback)
+	default:
+		http.Error(w, `{"error":"`+fallback+`"}`, http.StatusInternalServerError)
+	}
 }
