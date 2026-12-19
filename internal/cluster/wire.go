@@ -52,6 +52,8 @@ const (
 	WireControlFlushed WireType = "control_flushed"
 	WireVoiceUp        WireType = "voice_up"
 	WireVoiceDown      WireType = "voice_down"
+	WireAudioPolicy    WireType = "audio_policy"
+	WireUserStatsUp    WireType = "user_stats_up"
 	WireDisconnect     WireType = "disconnect"
 	WireCloseSession   WireType = "close_session"
 )
@@ -69,11 +71,12 @@ type Hello struct {
 }
 
 type HelloAck struct {
-	Version      ProtocolVersion `json:"version"`
-	CoreEpoch    CoreEpoch       `json:"core_epoch"`
-	EdgeInstance EdgeInstanceRef `json:"edge_instance"`
-	Capabilities []string        `json:"capabilities,omitempty"`
-	Error        string          `json:"error,omitempty"`
+	Version      ProtocolVersion  `json:"version"`
+	CoreEpoch    CoreEpoch        `json:"core_epoch"`
+	EdgeInstance EdgeInstanceRef  `json:"edge_instance"`
+	Capabilities []string         `json:"capabilities,omitempty"`
+	ServerInfo   *AudioServerInfo `json:"server_info,omitempty"`
+	Error        string           `json:"error,omitempty"`
 }
 
 type AuthRequest struct {
@@ -183,7 +186,7 @@ func validWireType(t WireType) bool {
 	switch t {
 	case WireHello, WireHelloAck, WireHeartbeat, WireAuthRequest, WireAuthResult,
 		WireTransportReady, WireControlUp, WireControlDown, WireControlFlush, WireControlFlushed, WireVoiceUp, WireVoiceDown,
-		WireDisconnect, WireCloseSession:
+		WireDisconnect, WireCloseSession, WireAudioPolicy, WireUserStatsUp:
 		return true
 	default:
 		return false

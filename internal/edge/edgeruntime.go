@@ -47,9 +47,11 @@ type EdgeRuntime struct {
 // ClientConnRef for relay addressing; the Core identity is what the
 // initial-sync relay (network phase) will address replies through.
 type coreSession struct {
-	sessionID  uint32
-	generation uint64
-	cryptoMode string
+	sessionID     uint32
+	generation    uint64
+	cryptoMode    string
+	audioRevision uint64
+	forceTunnel   bool
 }
 
 // NewEdgeRuntime builds the runtime around its Remote Core handle.
@@ -75,10 +77,11 @@ func (e *EdgeRuntime) BindUDP(conn net.PacketConn) {
 	e.udp = conn
 }
 
-// SetupConn installs edge-local per-connection wiring. TCP Ping already
-// terminates inside connection.Conn; the Core metric sink is not applicable
-// to a remote edge (metrics travel with the edge-core protocol instead).
-func (e *EdgeRuntime) SetupConn(*connection.Conn) {}
+// SetupConn leaves the Ping exchange at the Edge and exports only a bounded
+// diagnostic snapshot, if the Core negotiated the transport capability.
+func (e *EdgeRuntime) SetupConn(c *connection.Conn) {
+	c.SetUserStatsReporter(e.reportUserStats)
+}
 
 // OnClose is the physical disconnect cleanup: it releases the edge-local
 // ClientConnRef. Core-side session teardown is driven by the edge-core
@@ -177,6 +180,7 @@ func (e *EdgeRuntime) handleVersion(c *connection.Conn, payload []byte) error {
 	}
 	c.SetClientCryptoModes(v.CryptoModes)
 	c.SetClientVersion(ClientVersionFull(v))
+	c.SetUserStatsVersion(v.Release, v.OS, v.OSVersion)
 	c.NegotiateAudioWireMode(ProtocolVersionV2)
 	slog.Debug("edge: client version", "release", v.Release, "os", v.OS, "wire_mode", c.AudioWireMode())
 	return nil
@@ -233,6 +237,7 @@ func (e *EdgeRuntime) handleAuthenticate(c *connection.Conn, payload []byte) err
 	if !session.Valid() {
 		return SendReject(c, messages.RejectAuthenticatorFail, "Invalid Core session")
 	}
+	c.SetUserStatsCodecs(authMsg.Opus, authMsg.CeltVersions)
 	mode := negotiateRemoteCrypto(c)
 	key, encNonce, decNonce := remoteCryptMaterial(mode)
 	c.Crypt = crypto.NewCryptState(mode)
@@ -349,6 +354,7 @@ func (e *EdgeRuntime) handleUDPTunnel(c *connection.Conn, payload []byte) error 
 		return nil
 	}
 	if transport, ok := e.core.(RemoteCoreTransport); ok {
+		c.RecordUserStatsVoice(len(payload))
 		return transport.VoiceUp(context.Background(), cluster.SessionRef{SessionID: s.sessionID, Generation: s.generation}, frame)
 	}
 	return ErrCoreProtocolNotImplemented
@@ -357,11 +363,8 @@ func (e *EdgeRuntime) handleUDPTunnel(c *connection.Conn, payload []byte) error 
 // HandleUDP is the edge-owned UDP ingress. Unencrypted server-list probes are
 // answered locally like the Local Edge does.
 func (e *EdgeRuntime) HandleUDP(addr net.Addr, data []byte) {
-	e.mu.RLock()
-	userCount := len(e.sessions)
-	e.mu.RUnlock()
-	if reply := PlainPingReply(data, userCount, e.cfg.MaxUsers, e.cfg.MaxBandwidth); reply != nil {
-		if e.udp != nil {
+	if reply, handled := ServerListPingReply(data, e.audioProbeInfo); handled {
+		if reply != nil && e.udp != nil {
 			_, _ = e.udp.WriteTo(reply, addr)
 		}
 		return
@@ -384,40 +387,49 @@ func (e *EdgeRuntime) HandleUDP(addr net.Addr, data []byte) {
 		}
 	}
 	if c == nil {
-		for candidate, connID := range e.bySession {
-			conn := e.conns[connID]
-			if conn == nil || conn.State() != connection.StateActive || conn.Crypt == nil {
-				continue
-			}
-			if err := conn.Crypt.Decrypt(plain, data); err == nil {
-				c = conn
-				ref = candidate
-				plain = plain[:len(data)-conn.Crypt.Overhead()]
-				break
+		// Lite does not authenticate packets. Try the authenticated crypto modes
+		// first, matching Local Edge, regardless of connection map order.
+	findSender:
+		for _, cryptMode := range []crypto.Mode{crypto.ModeSecure, crypto.ModeLegacy, crypto.ModeLite} {
+			for candidate, connID := range e.bySession {
+				conn := e.conns[connID]
+				if conn == nil || conn.State() != connection.StateActive || conn.Crypt == nil || conn.Crypt.Mode() != cryptMode {
+					continue
+				}
+				if err := conn.Crypt.Decrypt(plain, data); err == nil {
+					c, ref = conn, candidate
+					plain = plain[:len(data)-conn.Crypt.Overhead()]
+					break findSender
+				}
 			}
 		}
 	}
 	e.mu.RUnlock()
-	if c == nil || len(plain) == 0 {
+	if c == nil || len(plain) == 0 || len(plain) > audio.MaxPacketSize {
 		return
 	}
 	e.mu.Lock()
+	connID, exists := e.bySession[ref]
+	if !exists || e.conns[connID] != c || c.State() != connection.StateActive {
+		e.mu.Unlock()
+		return
+	}
+	session := e.sessions[connID]
+	if previous := e.udpBySession[ref]; previous != nil && previous.String() != addr.String() && e.sessionByAddr[previous.String()] == ref {
+		delete(e.sessionByAddr, previous.String())
+	}
 	e.udpBySession[ref] = addr
 	e.sessionByAddr[addr.String()] = ref
 	e.mu.Unlock()
 	mode := c.AudioWireMode()
 	isPing := mode == audio.WireLegacy && plain[0]>>5 == 1 || mode == audio.WireProtobuf && plain[0] == 1
 	if isPing {
-		timestamp, extended, err := audio.DecodePing(mode, plain)
-		if err != nil {
+		if e.forceAudioTunnel(session) {
 			return
 		}
-		if mode == audio.WireProtobuf {
-			if extended {
-				plain = ProtobufPingReply(plain[1:], userCount, e.cfg.MaxUsers, e.cfg.MaxBandwidth)
-			} else {
-				plain = AppendProtoVarintField([]byte{1}, 1, timestamp)
-			}
+		plain = AuthenticatedPingReply(mode, plain, e.audioProbeInfo)
+		if plain == nil {
+			return
 		}
 		enc := make([]byte, len(plain)+c.Crypt.Overhead())
 		if c.Crypt.Encrypt(enc, plain) == nil && e.udp != nil {
@@ -430,6 +442,7 @@ func (e *EdgeRuntime) HandleUDP(addr net.Addr, data []byte) {
 		return
 	}
 	if transport, ok := e.core.(RemoteCoreTransport); ok {
+		c.RecordUserStatsVoice(len(plain))
 		_ = transport.VoiceUp(context.Background(), ref, frame)
 	}
 }
@@ -476,6 +489,7 @@ func (e *EdgeRuntime) DeliverVoice(batch cluster.VoiceBatch) {
 		e.mu.RLock()
 		connID, ok := e.bySession[recipient.Session]
 		c := e.conns[connID]
+		session := e.sessions[connID]
 		addr := e.udpBySession[recipient.Session]
 		e.mu.RUnlock()
 		if !ok || c == nil || c.State() != connection.StateActive {
@@ -487,7 +501,7 @@ func (e *EdgeRuntime) DeliverVoice(batch cluster.VoiceBatch) {
 		if err != nil {
 			continue
 		}
-		if !recipient.ForceTunnel && addr != nil && e.udp != nil && c.Crypt != nil {
+		if !recipient.ForceTunnel && !e.forceAudioTunnel(session) && addr != nil && e.udp != nil && c.Crypt != nil {
 			enc := make([]byte, len(packet)+c.Crypt.Overhead())
 			if c.Crypt.Encrypt(enc, packet) == nil {
 				if _, err = e.udp.WriteTo(enc, addr); err == nil {

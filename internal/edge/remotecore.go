@@ -80,19 +80,24 @@ type pendingResult struct {
 }
 
 type RemoteCoreClient struct {
-	cfg       RemoteCoreClientConfig
-	mu        sync.RWMutex
-	conn      net.Conn
-	instance  cluster.EdgeInstanceRef
-	epoch     cluster.CoreEpoch
-	delivery  RemoteDelivery
-	out       chan clientOut
-	done      chan struct{}
-	closeOnce sync.Once
-	nextID    atomic.Uint64
-	pendingMu sync.Mutex
-	pending   map[uint64]chan pendingResult
-	sessions  map[uint32]cluster.SessionRef
+	cfg           RemoteCoreClientConfig
+	mu            sync.RWMutex
+	conn          net.Conn
+	instance      cluster.EdgeInstanceRef
+	epoch         cluster.CoreEpoch
+	audioPolicyV1 bool
+	audioInfo     *cluster.AudioServerInfo
+	audioInfoAt   time.Time
+	userStatsV1   bool
+	userStatsOut  userStatsMailbox
+	delivery      RemoteDelivery
+	out           chan clientOut
+	done          chan struct{}
+	closeOnce     sync.Once
+	nextID        atomic.Uint64
+	pendingMu     sync.Mutex
+	pending       map[uint64]chan pendingResult
+	sessions      map[uint32]cluster.SessionRef
 }
 
 type clientOut struct {
@@ -130,7 +135,7 @@ func NewRemoteCoreClientWithConfig(cfg RemoteCoreClientConfig) (*RemoteCoreClien
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = 256
 	}
-	return &RemoteCoreClient{cfg: cfg, out: make(chan clientOut, cfg.QueueSize), done: make(chan struct{}), pending: make(map[uint64]chan pendingResult), sessions: make(map[uint32]cluster.SessionRef)}, nil
+	return &RemoteCoreClient{cfg: cfg, out: make(chan clientOut, cfg.QueueSize), done: make(chan struct{}), pending: make(map[uint64]chan pendingResult), sessions: make(map[uint32]cluster.SessionRef), userStatsOut: userStatsMailbox{wake: make(chan struct{}, 1)}}, nil
 }
 
 func (c *RemoteCoreClient) Address() string              { return c.cfg.Address }
@@ -182,7 +187,7 @@ func (c *RemoteCoreClient) connectAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err = cluster.WriteWire(raw, cluster.WireHello, 1, cluster.Hello{Version: cluster.ProtocolVersion{Major: cluster.WireMajor, Minor: cluster.WireMinor}, EdgeID: c.cfg.EdgeID, Capabilities: []string{"control", "voice"}}); err != nil {
+	if err = cluster.WriteWire(raw, cluster.WireHello, 1, cluster.Hello{Version: cluster.ProtocolVersion{Major: cluster.WireMajor, Minor: cluster.WireMinor}, EdgeID: c.cfg.EdgeID, Capabilities: []string{"control", "voice", cluster.CapabilityAudioPolicyV1, cluster.CapabilityUserStatsV1}}); err != nil {
 		_ = raw.Close()
 		return err
 	}
@@ -208,6 +213,12 @@ func (c *RemoteCoreClient) connectAndServe(ctx context.Context) error {
 	c.conn = raw
 	c.instance = ack.EdgeInstance
 	c.epoch = ack.CoreEpoch
+	c.audioPolicyV1 = cluster.HasCapability(ack.Capabilities, cluster.CapabilityAudioPolicyV1)
+	c.userStatsV1 = cluster.HasCapability(ack.Capabilities, cluster.CapabilityUserStatsV1)
+	c.audioInfo, c.audioInfoAt = nil, time.Time{}
+	if c.audioPolicyV1 && ack.ServerInfo != nil {
+		c.audioInfo, c.audioInfoAt = ack.ServerInfo, time.Now()
+	}
 	delivery := c.delivery
 	c.mu.Unlock()
 	if oldEpoch != "" && oldEpoch != ack.CoreEpoch && delivery != nil {
@@ -248,6 +259,10 @@ func (c *RemoteCoreClient) drop(raw net.Conn, cause error) {
 	if c.conn == raw {
 		c.conn = nil
 		c.instance = cluster.EdgeInstanceRef{}
+		c.audioPolicyV1 = false
+		c.userStatsV1 = false
+		clear(c.userStatsOut.pending)
+		c.audioInfo, c.audioInfoAt = nil, time.Time{}
 		d := c.delivery
 		c.mu.Unlock()
 		if d != nil {
@@ -279,19 +294,42 @@ drained:
 func (c *RemoteCoreClient) writeLoop(raw net.Conn, connDone <-chan struct{}) error {
 	for {
 		select {
-		case o := <-c.out:
-			_ = raw.SetWriteDeadline(time.Now().Add(c.cfg.HeartbeatTimeout))
-			err := cluster.WriteWire(raw, o.typ, o.id, o.value)
-			if o.done != nil {
-				o.done <- err
-			}
-			if err != nil {
-				return err
+		case <-c.done:
+			return net.ErrClosed
+		case <-connDone:
+			return net.ErrClosed
+		default:
+		}
+		var o clientOut
+		select {
+		case o = <-c.out:
+		case <-c.userStatsOut.wake:
+			// Stats use a separate bounded mailbox. Prefer already queued
+			// control/heartbeat traffic; send at most one sample per turn.
+			select {
+			case o = <-c.out:
+				c.userStatsOut.signal()
+			default:
+				if sample, ok := c.takeUserStats(raw); ok {
+					_ = raw.SetWriteDeadline(time.Now().Add(min(time.Second, c.cfg.HeartbeatTimeout)))
+					if err := cluster.WriteWire(raw, cluster.WireUserStatsUp, 0, sample); err != nil {
+						return err
+					}
+				}
+				continue
 			}
 		case <-c.done:
 			return net.ErrClosed
 		case <-connDone:
 			return net.ErrClosed
+		}
+		_ = raw.SetWriteDeadline(time.Now().Add(c.cfg.HeartbeatTimeout))
+		err := cluster.WriteWire(raw, o.typ, o.id, o.value)
+		if o.done != nil {
+			o.done <- err
+		}
+		if err != nil {
+			return err
 		}
 	}
 }
@@ -304,6 +342,13 @@ func (c *RemoteCoreClient) readLoop(raw net.Conn) error {
 		}
 		switch env.Type {
 		case cluster.WireHeartbeat:
+			if err := c.receiveAudioHeartbeat(raw, env); err != nil {
+				return err
+			}
+		case cluster.WireAudioPolicy:
+			if err := c.receiveAudioPolicies(raw, env); err != nil {
+				return err
+			}
 		case cluster.WireAuthResult:
 			var resp cluster.AuthResponse
 			if err = cluster.DecodeWire(env, &resp); err != nil {
@@ -456,6 +501,9 @@ func (c *RemoteCoreClient) VoiceUp(ctx context.Context, ref cluster.SessionRef, 
 	return c.send(cluster.WireVoiceUp, 0, cluster.VoiceUp{Session: ref, Frame: f}, false)
 }
 func (c *RemoteCoreClient) Disconnect(ref cluster.SessionRef) {
+	c.mu.Lock()
+	delete(c.userStatsOut.pending, ref)
+	c.mu.Unlock()
 	_ = c.send(cluster.WireDisconnect, 0, cluster.SessionEvent{Session: ref}, false)
 }
 func (c *RemoteCoreClient) Close() error {

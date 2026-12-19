@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 var (
@@ -14,18 +15,20 @@ var (
 )
 
 type entry struct {
-	transition sync.Mutex
-	ref        SessionRef
-	edge       EdgeID
-	state      SessionState
-	announced  bool
+	transition  sync.Mutex
+	ref         SessionRef
+	edge        EdgeID
+	state       SessionState
+	announced   bool
+	activeSince time.Time
 }
 
 type SessionSnapshot struct {
-	Ref       SessionRef
-	Edge      EdgeID
-	State     SessionState
-	Announced bool
+	Ref         SessionRef
+	Edge        EdgeID
+	State       SessionState
+	Announced   bool
+	ActiveSince time.Time
 }
 
 // Registry is the authoritative location and lifecycle index for live sessions.
@@ -173,6 +176,27 @@ func (r *Registry) WithSession(ref SessionRef, fn func() error) error {
 	})
 }
 
+// TryWithActiveSession applies a best-effort observation only to the exact
+// current owner and session. It never waits for a sync or teardown transition;
+// in particular a telemetry frame must not block the Edge's flush receipt.
+// The callback must not perform network I/O or a lifecycle transition.
+func (r *Registry) TryWithActiveSession(ref SessionRef, owner EdgeInstanceRef, use func()) {
+	r.mu.RLock()
+	e := r.sessions[ref.SessionID]
+	r.mu.RUnlock()
+	if e == nil || e.ref != ref || !e.transition.TryLock() {
+		return
+	}
+	defer e.transition.Unlock()
+	r.mu.RLock()
+	generation, owned := r.edges[owner.EdgeID]
+	valid := r.sessions[ref.SessionID] == e && e.edge == owner.EdgeID && e.state == StateActive && owned && generation == owner.Generation
+	r.mu.RUnlock()
+	if valid {
+		use()
+	}
+}
+
 func (r *Registry) CommitActive(ref SessionRef) error {
 	return r.CommitActiveAndAnnounce(ref, nil)
 }
@@ -207,6 +231,7 @@ func (r *Registry) commitActive(ref SessionRef) error {
 		return ErrInvalidState
 	}
 	e.state = StateActive
+	e.activeSince = time.Now()
 	return nil
 }
 
@@ -286,6 +311,20 @@ func (r *Registry) RemoveEdge(id EdgeID, generation uint64) []SessionRef {
 	return removed
 }
 
+// ActiveCount reports the running Core's active sessions, not those that are
+// still syncing or closing. It does not allocate a session snapshot.
+func (r *Registry) ActiveCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	count := 0
+	for _, e := range r.sessions {
+		if e.state == StateActive {
+			count++
+		}
+	}
+	return count
+}
+
 func (r *Registry) Sessions() []SessionSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -297,7 +336,7 @@ func (r *Registry) Sessions() []SessionSnapshot {
 }
 
 func snapshot(e *entry) SessionSnapshot {
-	return SessionSnapshot{Ref: e.ref, Edge: e.edge, State: e.state, Announced: e.announced}
+	return SessionSnapshot{Ref: e.ref, Edge: e.edge, State: e.state, Announced: e.announced, ActiveSince: e.activeSince}
 }
 
 // CloseAndUnbind 将同一 generation 的清理串行化，回调只执行一次。

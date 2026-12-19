@@ -44,13 +44,11 @@ type Conn struct {
 	serverID          uint
 	userName          string
 
-	writeCh chan writeReq
-	pending atomic.Int64
-	done    chan struct{}
-	onClose func(*Conn)
-	// pingMetric reports the client-advertised TCP latency (typed business
-	// metric) up to Core. Ping itself terminates at the edge.
-	pingMetric func(*Conn, float32)
+	writeCh   chan writeReq
+	pending   atomic.Int64
+	done      chan struct{}
+	onClose   func(*Conn)
+	userStats userStatsCollector
 }
 
 // flushTimeout bounds how long a kick or ban waits for the queued reason to
@@ -115,8 +113,14 @@ func (c *Conn) State() State {
 // SetActive sets state to Active.
 func (c *Conn) SetActive() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.state = StateActive
+	activated := c.state == StateAuthenticating
+	if activated {
+		c.state = StateActive
+	}
+	c.mu.Unlock()
+	if activated {
+		c.beginUserStats()
+	}
 }
 
 // SetUserName records the authenticated user's name for logging.
@@ -216,6 +220,7 @@ func (c *Conn) Close() error {
 	c.state = StateClosed
 	onClose := c.onClose
 	c.mu.Unlock()
+	c.stopUserStats()
 	close(c.done)
 	err := c.Conn.Close()
 	if onClose != nil {
@@ -260,39 +265,24 @@ func (c *Conn) AwaitFlush(ctx context.Context) error {
 	return nil
 }
 
-// SetPingReporter installs the Core-side sink for client-advertised TCP
-// latency. Ping replies themselves never leave the edge.
-func (c *Conn) SetPingReporter(fn func(*Conn, float32)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.pingMetric = fn
-}
-
-// replyPing terminates TCP Ping at the edge (split-owned protocol): the echo
-// timestamp and the local UDP crypto counters stay here; only TCPPingAvg is
-// reported up as a typed business metric.
+// replyPing terminates TCP Ping at the edge. Diagnostics collect the typed
+// counters separately; Core receives neither the timestamp nor CryptState.
 func (c *Conn) replyPing(payload []byte) {
-	resp := messages.Ping{}
-	if len(payload) > 0 {
-		var p messages.Ping
-		if err := p.Unmarshal(payload); err != nil {
-			return
-		}
-		resp.Timestamp = p.Timestamp
-		c.mu.RLock()
-		report := c.pingMetric
-		c.mu.RUnlock()
-		if p.TCPPingAvg > 0 && report != nil {
-			report(c, p.TCPPingAvg)
-		}
+	var p messages.Ping
+	if err := p.Unmarshal(payload); err != nil {
+		return
 	}
-	if resp.Timestamp == 0 {
+	resp := messages.Ping{Timestamp: p.Timestamp, SetFields: messages.PingSetTimestamp}
+	if !p.Has(messages.PingSetTimestamp) {
 		resp.Timestamp = uint64(time.Now().UnixMicro())
 	}
-	if c.Crypt != nil {
+	encrypted := c.Crypt != nil && c.Crypt.Mode() != crypto.ModeLite
+	if encrypted {
 		resp.Good, resp.Late, resp.Lost, resp.Resync = c.Crypt.Stats()
+		resp.SetFields |= messages.PingSetGood | messages.PingSetLate | messages.PingSetLost | messages.PingSetResync
 	}
 	_ = c.WriteMessage(protocol.MessagePing, &resp)
+	c.recordUserStatsPing(p, resp, encrypted)
 }
 
 // Run runs the read and write loops.
@@ -324,6 +314,8 @@ func (c *Conn) Run(ctx context.Context, handler protocol.HandlerTable) error {
 		}
 		if err := handler.Dispatch(msgType, payload, c); err != nil {
 			slog.Debug("handler error", "type", msgType, "err", err)
+		} else if state == StateActive {
+			c.recordUserStatsControl(msgType)
 		}
 	}
 }

@@ -9,6 +9,7 @@ package edge
 import (
 	"encoding/binary"
 
+	"github.com/dchote/go-mumble-server/internal/cluster"
 	"github.com/dchote/go-mumble-server/internal/connection"
 	"github.com/dchote/go-mumble-server/pkg/mumble/audio"
 	"github.com/dchote/go-mumble-server/pkg/mumble/protocol"
@@ -90,21 +91,58 @@ const (
 // echo pings from unknown senders get nothing, which keeps the socket from
 // being a reflection amplifier.
 func PlainPingReply(data []byte, userCount, maxUsers, maxBandwidth int) []byte {
+	reply, _ := ServerListPingReply(data, func() (cluster.AudioServerInfo, bool) {
+		return cluster.AudioServerInfo{UserCount: userCount, MaxUsers: maxUsers, MaxBandwidth: maxBandwidth}, true
+	})
+	return reply
+}
+
+// ServerListPingReply calls info only for a valid extended probe. If no live
+// snapshot is available, consume the probe without trying to decrypt it.
+func ServerListPingReply(data []byte, info func() (cluster.AudioServerInfo, bool)) (reply []byte, handled bool) {
 	// Legacy (≤1.4) probe: 12 bytes, no header, leading u32 zero.
 	if len(data) == 12 && binary.BigEndian.Uint32(data[0:4]) == 0 {
+		snapshot, ok := info()
+		if !ok {
+			return nil, true
+		}
 		out := make([]byte, 24)
 		binary.BigEndian.PutUint32(out[0:4], pingLegacyVersion)
 		copy(out[4:12], data[4:12]) // timestamp is opaque, echo request bytes verbatim
-		binary.BigEndian.PutUint32(out[12:16], uint32(userCount))
-		binary.BigEndian.PutUint32(out[16:20], uint32(maxUsers))
-		binary.BigEndian.PutUint32(out[20:24], uint32(maxBandwidth))
-		return out
+		binary.BigEndian.PutUint32(out[12:16], uint32(snapshot.UserCount))
+		binary.BigEndian.PutUint32(out[16:20], uint32(snapshot.MaxUsers))
+		binary.BigEndian.PutUint32(out[20:24], uint32(snapshot.MaxBandwidth))
+		return out, true
 	}
 	// New (1.5+) probe: header byte plus protobuf MumbleUDP.Ping.
 	if len(data) > 1 && data[0] == pingHeaderProtobuf {
-		return ProtobufPingReply(data[1:], userCount, maxUsers, maxBandwidth)
+		if timestamp, extended, err := audio.DecodePing(audio.WireProtobuf, data); err == nil && extended {
+			snapshot, ok := info()
+			if !ok {
+				return nil, true
+			}
+			return extendedPingReply(timestamp, snapshot), true
+		}
 	}
-	return nil
+	return nil, false
+}
+
+// AuthenticatedPingReply preserves the negotiated format. When extended info
+// is unavailable, still confirm reachability by returning the timestamp only.
+func AuthenticatedPingReply(mode audio.WireMode, packet []byte, info func() (cluster.AudioServerInfo, bool)) []byte {
+	timestamp, extended, err := audio.DecodePing(mode, packet)
+	if err != nil {
+		return nil
+	}
+	if mode == audio.WireLegacy {
+		return packet
+	}
+	if extended {
+		if snapshot, ok := info(); ok {
+			return extendedPingReply(timestamp, snapshot)
+		}
+	}
+	return AppendProtoVarintField([]byte{pingHeaderProtobuf}, 1, timestamp)
 }
 
 // ProtobufPingReply answers a 1.5+ probe encoded as MumbleUDP.Ping. Only the
@@ -120,13 +158,17 @@ func ProtobufPingReply(body []byte, userCount, maxUsers, maxBandwidth int) []byt
 	if !requestInfo {
 		return nil
 	}
+	return extendedPingReply(timestamp, cluster.AudioServerInfo{UserCount: userCount, MaxUsers: maxUsers, MaxBandwidth: maxBandwidth})
+}
+
+func extendedPingReply(timestamp uint64, info cluster.AudioServerInfo) []byte {
 	out := make([]byte, 1, 32)
 	out[0] = pingHeaderProtobuf
 	out = AppendProtoVarintField(out, 1, timestamp)
 	out = AppendProtoVarintField(out, 3, pingVersionV2)
-	out = AppendProtoVarintField(out, 4, uint64(userCount))
-	out = AppendProtoVarintField(out, 5, uint64(maxUsers))
-	out = AppendProtoVarintField(out, 6, uint64(maxBandwidth))
+	out = AppendProtoVarintField(out, 4, uint64(info.UserCount))
+	out = AppendProtoVarintField(out, 5, uint64(info.MaxUsers))
+	out = AppendProtoVarintField(out, 6, uint64(info.MaxBandwidth))
 	return out
 }
 

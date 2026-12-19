@@ -34,16 +34,16 @@ type RemoteEdgeServerConfig struct {
 }
 
 type RemoteEdgeServer struct {
-	registry  *Registry
-	backend   RemoteEdgeBackend
-	cfg       RemoteEdgeServerConfig
-	epoch     CoreEpoch
-	mu        sync.Mutex
+	registry   *Registry
+	backend    RemoteEdgeBackend
+	cfg        RemoteEdgeServerConfig
+	epoch      CoreEpoch
+	mu         sync.Mutex
 	registerMu sync.Mutex
-	listener  net.Listener
-	instances map[EdgeID]*edgeWireConn
-	nextGen   map[EdgeID]uint64
-	closeOnce sync.Once
+	listener   net.Listener
+	instances  map[EdgeID]*edgeWireConn
+	nextGen    map[EdgeID]uint64
+	closeOnce  sync.Once
 }
 
 func NewRemoteEdgeServer(registry *Registry, listenAddr string) *RemoteEdgeServer {
@@ -163,14 +163,27 @@ func (s *RemoteEdgeServer) serve(ctx context.Context, tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	ec := newEdgeWireConn(s, tc, instance)
+	capabilities := []string{"control", "voice"}
+	var audioInfo AudioInfoSource
+	var serverInfo *AudioServerInfo
+	if source, ok := s.backend.(AudioInfoSource); ok && HasCapability(hello.Capabilities, CapabilityAudioPolicyV1) {
+		audioInfo = source
+		info := source.AudioServerInfo()
+		serverInfo = &info
+		capabilities = append(capabilities, CapabilityAudioPolicyV1)
+	}
+	ec := newEdgeWireConn(s, tc, instance, audioInfo)
+	if sink, ok := s.backend.(UserStatsSink); ok && HasCapability(hello.Capabilities, CapabilityUserStatsV1) {
+		ec.userStatsSink = sink
+		capabilities = append(capabilities, CapabilityUserStatsV1)
+	}
 	s.mu.Lock()
 	s.instances[hello.EdgeID] = ec
 	s.mu.Unlock()
 	if s.backend != nil {
 		s.backend.EdgeConnected(instance, ec)
 	}
-	if err = ec.send(WireHelloAck, env.ID, HelloAck{Version: ProtocolVersion{Major: WireMajor, Minor: WireMinor}, CoreEpoch: s.epoch, EdgeInstance: instance, Capabilities: []string{"control", "voice"}}, true); err != nil {
+	if err = ec.send(WireHelloAck, env.ID, HelloAck{Version: ProtocolVersion{Major: WireMajor, Minor: WireMinor}, CoreEpoch: s.epoch, EdgeInstance: instance, Capabilities: capabilities, ServerInfo: serverInfo}, true); err != nil {
 		ec.close()
 		return
 	}
@@ -208,21 +221,27 @@ type wireOut struct {
 	done  chan error
 }
 type edgeWireConn struct {
-	server    *RemoteEdgeServer
-	conn      net.Conn
-	instance  EdgeInstanceRef
-	out       chan wireOut
-	done      chan struct{}
-	once      sync.Once
-	lastSeen  atomic.Int64
-	nextID    atomic.Uint64
-	flushMu   sync.Mutex
-	flushWait map[uint64]chan error
-	sessions  map[uint64]SessionRef
+	server        *RemoteEdgeServer
+	conn          net.Conn
+	instance      EdgeInstanceRef
+	out           chan wireOut
+	done          chan struct{}
+	once          sync.Once
+	lastSeen      atomic.Int64
+	nextID        atomic.Uint64
+	flushMu       sync.Mutex
+	flushWait     map[uint64]chan error
+	sessions      map[uint64]SessionRef
+	audioInfo     AudioInfoSource
+	audioOut      audioPolicyMailbox
+	userStatsSink UserStatsSink
 }
 
-func newEdgeWireConn(s *RemoteEdgeServer, c net.Conn, instance EdgeInstanceRef) *edgeWireConn {
-	e := &edgeWireConn{server: s, conn: c, instance: instance, out: make(chan wireOut, s.cfg.QueueSize), done: make(chan struct{}), flushWait: make(map[uint64]chan error), sessions: make(map[uint64]SessionRef)}
+func newEdgeWireConn(s *RemoteEdgeServer, c net.Conn, instance EdgeInstanceRef, audioInfo AudioInfoSource) *edgeWireConn {
+	e := &edgeWireConn{server: s, conn: c, instance: instance, out: make(chan wireOut, s.cfg.QueueSize), done: make(chan struct{}), flushWait: make(map[uint64]chan error), sessions: make(map[uint64]SessionRef), audioInfo: audioInfo}
+	if audioInfo != nil {
+		e.audioOut.wake = make(chan struct{}, 1)
+	}
 	e.lastSeen.Store(time.Now().UnixNano())
 	go e.writeLoop()
 	return e
@@ -264,6 +283,16 @@ func (e *edgeWireConn) writeLoop() {
 				e.close()
 				return
 			}
+		case <-e.audioOut.wake:
+			batch := e.audioOut.take()
+			if len(batch) == 0 {
+				continue
+			}
+			_ = e.conn.SetWriteDeadline(time.Now().Add(e.server.cfg.HeartbeatTimeout))
+			if err := WriteWire(e.conn, WireAudioPolicy, 0, AudioPolicyUpdate{Sessions: batch}); err != nil {
+				e.close()
+				return
+			}
 		case <-e.done:
 			return
 		}
@@ -282,7 +311,12 @@ func (e *edgeWireConn) run(ctx context.Context) {
 					e.close()
 					return
 				}
-				_ = e.send(WireHeartbeat, 0, nil, false)
+				var body any
+				if e.audioInfo != nil {
+					info := e.audioInfo.AudioServerInfo()
+					body = AudioPolicyHeartbeat{ServerInfo: &info}
+				}
+				_ = e.send(WireHeartbeat, 0, body, false)
 			case <-e.done:
 				return
 			case <-ctx.Done():
@@ -368,6 +402,17 @@ func (e *edgeWireConn) handle(ctx context.Context, env WireEnvelope) error {
 			return err
 		}
 		return b.VoiceRemote(ctx, e.instance, voice)
+	case WireUserStatsUp:
+		// Best effort: stale, invalid, or non-negotiated telemetry cannot
+		// interrupt control or tear down a shared Edge connection.
+		if e.userStatsSink == nil || len(env.Data) == 0 || len(env.Data) > 4096 {
+			return nil
+		}
+		var m UserStatsUp
+		if DecodeWire(env, &m) == nil && m.Session.Valid() && e.sessions[m.ConnectionID] == m.Session {
+			e.userStatsSink.ReportRemoteUserStats(e.instance, m)
+		}
+		return nil
 	case WireDisconnect:
 		var event SessionEvent
 		if err := DecodeWire(env, &event); err != nil {
