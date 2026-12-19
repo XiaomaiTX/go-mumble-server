@@ -2,6 +2,7 @@ package rest
 
 import (
 	"github.com/dchote/go-mumble-server/internal/acl"
+	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/mumble"
 	"github.com/dchote/go-mumble-server/internal/user"
 	"gorm.io/gorm"
@@ -15,6 +16,9 @@ type MumbleUserAdapter struct {
 
 // ListConnected returns connected users for REST API with is_admin resolved for display.
 func (a *MumbleUserAdapter) ListConnected(serverID uint, db *gorm.DB, includeSensitive bool) interface{} {
+	if serverID != database.DefaultVirtualServerID || a.Manager == nil {
+		return []ConnectedUser{}
+	}
 	users := a.Manager.SnapshotAll()
 	out := make([]ConnectedUser, len(users))
 	for i, u := range users {

@@ -8,11 +8,12 @@ import (
 
 	"github.com/dchote/go-mumble-server/internal/acl"
 	"github.com/dchote/go-mumble-server/internal/auth"
-	"github.com/dchote/go-mumble-server/internal/cert"
 	"github.com/dchote/go-mumble-server/internal/channel"
 	"github.com/dchote/go-mumble-server/internal/config"
 	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/database/models"
+	"github.com/dchote/go-mumble-server/internal/httputil"
+	"github.com/dchote/go-mumble-server/pkg/mumble"
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
 )
@@ -41,38 +42,41 @@ type ChannelCryptoLister interface {
 	ChannelCryptoModes(serverID uint) map[uint32]string
 }
 
+// ChannelController is the live Core's serialized management surface.
+type ChannelController interface {
+	ListChannels() []*mumble.Channel
+	CreatePermanentChannel(parent uint32, name, description string, position int32, maxUsers uint32) (*mumble.Channel, error)
+	UpdateManagedChannel(id uint32, opts channel.UpdateOpts) error
+	DeleteManagedChannel(id uint32) error
+}
+
 // ServerHandler handles server and channel REST endpoints.
 type ServerHandler struct {
+	Channels         ChannelController
 	db               *gorm.DB
-	cfg              *config.Config
 	connectedUsers   ConnectedUserLister
 	userActioner     ConnectedUserActioner
 	channelCrypto    ChannelCryptoLister
 	getChanMgr       func(serverID uint) *channel.Manager
 	onChannelMutated OnChannelMutated
 	onConfigChange   OnConfigChange
-	metaHost         string
 	metaMumblePort   int
 }
 
 // NewServerHandler creates a ServerHandler.
-func NewServerHandler(db *gorm.DB, cfg *config.Config, connectedUsers ConnectedUserLister, userActioner ConnectedUserActioner, channelCrypto ChannelCryptoLister, getChanMgr func(serverID uint) *channel.Manager, onChannelMutated OnChannelMutated, onConfigChange OnConfigChange) *ServerHandler {
+func NewServerHandler(db *gorm.DB, connectedUsers ConnectedUserLister, userActioner ConnectedUserActioner, channelCrypto ChannelCryptoLister, getChanMgr func(serverID uint) *channel.Manager, onChannelMutated OnChannelMutated, onConfigChange OnConfigChange) *ServerHandler {
 	meta, _ := config.LoadMetaConfig(db)
-	host, port := "0.0.0.0", 64738
+	port := 64738
 	if meta != nil {
-		host, port = meta.Host, meta.MumblePort
+		port = meta.MumblePort
 	}
-	return &ServerHandler{db: db, cfg: cfg, connectedUsers: connectedUsers, userActioner: userActioner, channelCrypto: channelCrypto, getChanMgr: getChanMgr, onChannelMutated: onChannelMutated, onConfigChange: onConfigChange, metaHost: host, metaMumblePort: port}
+	return &ServerHandler{db: db, connectedUsers: connectedUsers, userActioner: userActioner, channelCrypto: channelCrypto, getChanMgr: getChanMgr, onChannelMutated: onChannelMutated, onConfigChange: onConfigChange, metaMumblePort: port}
 }
 
-// List returns all virtual servers. Seeds a default server if none exist.
+// List returns the active logical server in the existing collection shape.
 func (h *ServerHandler) List(w http.ResponseWriter, r *http.Request) {
-	if err := database.EnsureDefaultVirtualServer(h.db, "Default", h.metaHost, h.metaMumblePort, 100, ""); err != nil {
-		http.Error(w, `{"error":"failed to ensure default server"}`, http.StatusInternalServerError)
-		return
-	}
-	var servers []models.VirtualServer
-	if err := h.db.Find(&servers).Error; err != nil {
+	servers := make([]models.VirtualServer, 0, 1)
+	if err := h.db.Where("id = ?", database.DefaultVirtualServerID).Find(&servers).Error; err != nil {
 		http.Error(w, `{"error":"failed to list servers"}`, http.StatusInternalServerError)
 		return
 	}
@@ -91,7 +95,7 @@ func (h *ServerHandler) Get(w http.ResponseWriter, r *http.Request) {
 	var vs models.VirtualServer
 	if err := h.db.First(&vs, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.Error(w, `{"error":"server not found"}`, http.StatusNotFound)
+			httputil.WriteError(w, http.StatusNotFound, "Server not found", "server_not_found", nil)
 			return
 		}
 		http.Error(w, `{"error":"failed to get server"}`, http.StatusInternalServerError)
@@ -101,47 +105,9 @@ func (h *ServerHandler) Get(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(vs)
 }
 
-// Create creates a new virtual server.
-func (h *ServerHandler) Create(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name        string `json:"name"`
-		Host        string `json:"host"`
-		Port        int    `json:"port"`
-		MaxUsers    int    `json:"max_users"`
-		WelcomeText string `json:"welcome_text"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
-		return
-	}
-	if body.Name == "" {
-		body.Name = "Server"
-	}
-	if body.Host == "" {
-		body.Host = h.metaHost
-	}
-	if body.Port == 0 {
-		body.Port = h.metaMumblePort
-	}
-	if body.MaxUsers <= 0 {
-		body.MaxUsers = 100
-	}
-	vs := models.VirtualServer{
-		Name:        body.Name,
-		Host:        body.Host,
-		Port:        body.Port,
-		MaxUsers:    body.MaxUsers,
-		WelcomeText: body.WelcomeText,
-	}
-	if err := h.db.Create(&vs).Error; err != nil {
-		http.Error(w, `{"error":"failed to create server"}`, http.StatusInternalServerError)
-		return
-	}
-	_, _, _ = cert.GetOrCreateCertForVirtualServer(h.db, vs.ID)
-	_ = config.EnsureServerConfig(h.db, vs.ID, h.cfg)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(vs)
+// Create preserves the old route without creating non-running instances.
+func (h *ServerHandler) Create(w http.ResponseWriter, _ *http.Request) {
+	httputil.WriteError(w, http.StatusConflict, "Only the default server is supported", "server_creation_disabled", nil)
 }
 
 // Update updates a virtual server.
@@ -166,7 +132,7 @@ func (h *ServerHandler) Update(w http.ResponseWriter, r *http.Request) {
 	var vs models.VirtualServer
 	if err := h.db.First(&vs, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.Error(w, `{"error":"server not found"}`, http.StatusNotFound)
+			httputil.WriteError(w, http.StatusNotFound, "Server not found", "server_not_found", nil)
 			return
 		}
 		http.Error(w, `{"error":"failed to get server"}`, http.StatusInternalServerError)
@@ -387,28 +353,9 @@ func (h *ServerHandler) UpdateMetaConfig(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Delete removes a virtual server.
-func (h *ServerHandler) Delete(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
-		http.Error(w, `{"error":"invalid server id"}`, http.StatusBadRequest)
-		return
-	}
-	var vs models.VirtualServer
-	if err := h.db.First(&vs, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.Error(w, `{"error":"server not found"}`, http.StatusNotFound)
-			return
-		}
-		http.Error(w, `{"error":"failed to get server"}`, http.StatusInternalServerError)
-		return
-	}
-	if err := h.db.Delete(&vs).Error; err != nil {
-		http.Error(w, `{"error":"failed to delete server"}`, http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+// Delete preserves the old route without deleting the running instance.
+func (h *ServerHandler) Delete(w http.ResponseWriter, _ *http.Request) {
+	httputil.WriteError(w, http.StatusConflict, "The default server cannot be deleted", "default_server_protected", nil)
 }
 
 // GetChannels returns the channel tree for a server. Seeds root channel if none exist.
@@ -420,17 +367,25 @@ func (h *ServerHandler) GetChannels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var channels []models.Channel
-	if err := h.db.Where("server_id = ?", id).Order("position, id").Find(&channels).Error; err != nil {
-		http.Error(w, `{"error":"failed to list channels"}`, http.StatusInternalServerError)
-		return
-	}
-	if len(channels) == 0 {
-		// Seeding belongs to the channel manager, which is the one place that
-		// guarantees the root lands at ID 0 where the protocol expects it.
-		h.chanManager(uint(id))
+	if h.Channels != nil {
+		for _, ch := range h.Channels.ListChannels() {
+			var parent *uint
+			if ch.ID != 0 {
+				parent = ptr(uint(ch.ParentID))
+			}
+			channels = append(channels, models.Channel{ID: uint(ch.ID), ServerID: uint(id), ParentID: parent, Name: ch.Name, Description: ch.Description, Position: ch.Position, MaxUsers: ch.MaxUsers, IsTemporary: ch.IsTemporary, Links: ch.Links})
+		}
+	} else {
 		if err := h.db.Where("server_id = ?", id).Order("position, id").Find(&channels).Error; err != nil {
 			http.Error(w, `{"error":"failed to list channels"}`, http.StatusInternalServerError)
 			return
+		}
+		if len(channels) == 0 {
+			h.chanManager(uint(id))
+			if err := h.db.Where("server_id = ?", id).Order("position, id").Find(&channels).Error; err != nil {
+				http.Error(w, `{"error":"failed to list channels"}`, http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 	var cryptoModes map[uint32]string
@@ -478,13 +433,21 @@ func (h *ServerHandler) CreateChannel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"name is required"}`, http.StatusBadRequest)
 		return
 	}
-	mgr := h.chanManager(uint(id))
-	ch := mgr.Create(body.ParentID, body.Name, body.Description, body.Position, body.Temporary, body.MaxUsers)
-	if ch == nil {
-		http.Error(w, `{"error":"failed to create channel"}`, http.StatusInternalServerError)
+	if body.Temporary {
+		httputil.WriteError(w, http.StatusConflict, "Create temporary channels from a Mumble client", "temporary_channel_native_only", nil)
 		return
 	}
-	if h.onChannelMutated != nil {
+	var ch *mumble.Channel
+	if h.Channels != nil {
+		ch, err = h.Channels.CreatePermanentChannel(body.ParentID, body.Name, body.Description, body.Position, body.MaxUsers)
+	} else if mgr := h.chanManager(uint(id)); mgr != nil {
+		ch = mgr.Create(body.ParentID, body.Name, body.Description, body.Position, false, body.MaxUsers)
+	}
+	if err != nil || ch == nil {
+		http.Error(w, `{"error":"failed to create channel"}`, http.StatusBadRequest)
+		return
+	}
+	if h.Channels == nil && h.onChannelMutated != nil {
 		h.onChannelMutated(uint(id), ch, ch.ID, false)
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -521,46 +484,46 @@ func (h *ServerHandler) UpdateChannel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
-	opts := channel.UpdateOpts{}
-	if body.Name != nil {
-		opts.Name = body.Name
+	opts := channel.UpdateOpts{Name: body.Name, Description: body.Description, Position: body.Position, MaxUsers: body.MaxUsers}
+	if body.Links != nil {
+		opts.Links = append([]uint32{}, (*body.Links)...)
 	}
-	if body.Description != nil {
-		opts.Description = body.Description
+	var existing *mumble.Channel
+	var mgr *channel.Manager
+	if h.Channels != nil {
+		for _, ch := range h.Channels.ListChannels() {
+			if ch.ID == uint32(chID) {
+				existing = ch
+				break
+			}
+		}
+	} else if mgr = h.chanManager(uint(serverID)); mgr != nil {
+		existing, _ = mgr.GetChannel(uint32(chID))
 	}
-	if body.Position != nil {
-		opts.Position = body.Position
-	}
-	if body.MaxUsers != nil {
-		opts.MaxUsers = body.MaxUsers
-	}
-	if body.Temporary != nil {
-		opts.Temporary = body.Temporary
-	}
-	mgr := h.chanManager(uint(serverID))
-	if _, ok := mgr.GetChannel(uint32(chID)); !ok {
+	if existing == nil {
 		http.Error(w, `{"error":"channel not found"}`, http.StatusNotFound)
 		return
 	}
-	if (body.Name != nil || body.Description != nil || body.Position != nil || body.MaxUsers != nil || body.Temporary != nil) && !mgr.Update(uint32(chID), opts) {
-		http.Error(w, `{"error":"channel not found or update failed"}`, http.StatusNotFound)
+	if body.Temporary != nil && *body.Temporary != existing.IsTemporary {
+		httputil.WriteError(w, http.StatusConflict, "Channel type cannot be changed", "channel_type_immutable", nil)
 		return
 	}
-	if h.onChannelMutated != nil {
-		if ch, ok := mgr.GetChannel(uint32(chID)); ok {
-			h.onChannelMutated(uint(serverID), ch, uint32(chID), false)
+	if h.Channels != nil {
+		if err := h.Channels.UpdateManagedChannel(uint32(chID), opts); err != nil {
+			http.Error(w, `{"error":"channel update rejected"}`, http.StatusBadRequest)
+			return
 		}
-	}
-	if body.Links != nil {
-		changed, ok := mgr.UpdateLinks(uint32(chID), *body.Links)
+	} else {
+		changed, ok := mgr.Apply(uint32(chID), opts)
 		if !ok {
-			http.Error(w, `{"error":"invalid channel links"}`, http.StatusBadRequest)
+			http.Error(w, `{"error":"channel update rejected"}`, http.StatusBadRequest)
 			return
 		}
 		if h.onChannelMutated != nil {
-			for _, changedID := range changed {
-				if ch, ok := mgr.GetChannel(changedID); ok {
-					h.onChannelMutated(uint(serverID), ch, changedID, false)
+			h.onChannelMutated(uint(serverID), existing, uint32(chID), false)
+			for _, id := range changed {
+				if ch, found := mgr.GetChannel(id); found {
+					h.onChannelMutated(uint(serverID), ch, id, false)
 				}
 			}
 		}
@@ -582,12 +545,17 @@ func (h *ServerHandler) DeleteChannel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid channel id"}`, http.StatusBadRequest)
 		return
 	}
-	mgr := h.chanManager(uint(serverID))
-	if !mgr.Remove(uint32(chID)) {
+	removed := false
+	if h.Channels != nil {
+		removed = h.Channels.DeleteManagedChannel(uint32(chID)) == nil
+	} else if mgr := h.chanManager(uint(serverID)); mgr != nil {
+		removed = mgr.Remove(uint32(chID))
+	}
+	if !removed {
 		http.Error(w, `{"error":"channel not found, is root, or has children"}`, http.StatusBadRequest)
 		return
 	}
-	if h.onChannelMutated != nil {
+	if h.Channels == nil && h.onChannelMutated != nil {
 		h.onChannelMutated(uint(serverID), nil, uint32(chID), true)
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -731,8 +699,18 @@ func (h *ServerHandler) doUserAction(w http.ResponseWriter, r *http.Request, act
 // Status returns overall server statistics.
 func (h *ServerHandler) Status(w http.ResponseWriter, r *http.Request) {
 	var serverCount, channelCount int64
-	h.db.Model(&models.VirtualServer{}).Count(&serverCount)
-	h.db.Model(&models.Channel{}).Count(&channelCount)
+	if err := h.db.Model(&models.VirtualServer{}).Where("id = ?", database.DefaultVirtualServerID).Count(&serverCount).Error; err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "Failed to count servers", "server_status_unavailable", nil)
+		return
+	}
+	if serverCount != 0 {
+		if h.Channels != nil {
+			channelCount = int64(len(h.Channels.ListChannels()))
+		} else if err := h.db.Model(&models.Channel{}).Where("server_id = ?", database.DefaultVirtualServerID).Count(&channelCount).Error; err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "Failed to count channels", "server_status_unavailable", nil)
+			return
+		}
+	}
 	meta, _ := config.LoadMetaConfig(h.db)
 	restPort := 64730
 	if meta != nil {

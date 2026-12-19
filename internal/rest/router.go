@@ -10,13 +10,16 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dchote/go-mumble-server/api"
 	"github.com/dchote/go-mumble-server/internal/channel"
 	"github.com/dchote/go-mumble-server/internal/config"
+	"github.com/dchote/go-mumble-server/internal/database"
 	"github.com/dchote/go-mumble-server/internal/handler"
+	"github.com/dchote/go-mumble-server/internal/httputil"
 	"github.com/dchote/go-mumble-server/internal/middleware"
 	"github.com/dchote/go-mumble-server/internal/service"
 	"github.com/go-chi/chi/v5"
@@ -53,26 +56,40 @@ type OnBanChange func(serverID uint)
 
 type RevalidateIdentity func(context.Context, uint32) error
 
+// CoreHooks connect persistent management operations to the running Core.
+// A router used without a Core still supports startup-independent tests.
+type CoreHooks struct {
+	ACL                 handler.ChannelACLService
+	Channels            handler.ChannelController
+	UnregisterLocalUser func(context.Context, uint32, func() error) error
+	UpdateLocalUser     func(context.Context, uint32, database.RegisteredUserUpdate, func() error) error
+}
+
 // RouterWithMumble sets up the REST API with optional Mumble connected-user listing.
 func RouterWithMumble(db *gorm.DB, cfg *config.Config, feFS fs.FS, userLister handler.ConnectedUserLister, userActioner handler.ConnectedUserActioner, channelCrypto handler.ChannelCryptoLister, getChanMgr GetChannelManager, onACLChange OnACLChange, onBanChange OnBanChange, onChannelMutated handler.OnChannelMutated, onConfigChange handler.OnConfigChange) http.Handler {
 	return RouterWithMumbleAndIdentity(db, cfg, feFS, userLister, userActioner, channelCrypto, getChanMgr, onACLChange, onBanChange, onChannelMutated, onConfigChange, nil)
 }
 
 // RouterWithMumbleAndIdentity adds the provider-neutral callback endpoint.
-func RouterWithMumbleAndIdentity(db *gorm.DB, cfg *config.Config, feFS fs.FS, userLister handler.ConnectedUserLister, userActioner handler.ConnectedUserActioner, channelCrypto handler.ChannelCryptoLister, getChanMgr GetChannelManager, onACLChange OnACLChange, onBanChange OnBanChange, onChannelMutated handler.OnChannelMutated, onConfigChange handler.OnConfigChange, revalidate RevalidateIdentity) http.Handler {
+func RouterWithMumbleAndIdentity(db *gorm.DB, cfg *config.Config, feFS fs.FS, userLister handler.ConnectedUserLister, userActioner handler.ConnectedUserActioner, channelCrypto handler.ChannelCryptoLister, getChanMgr GetChannelManager, onACLChange OnACLChange, onBanChange OnBanChange, onChannelMutated handler.OnChannelMutated, onConfigChange handler.OnConfigChange, revalidate RevalidateIdentity, hooks ...CoreHooks) http.Handler {
 	userSvc := service.NewUserService(db, cfg)
 	if onACLChange != nil {
 		userSvc.OnAuthorizationChange = func() {
-			// 当前 runtime 固定为 server 1，与 Mumble 适配器保持一致。
-			onACLChange(1)
+			onACLChange(database.DefaultVirtualServerID)
 		}
 	}
 	authHandler := handler.NewAuthHandler(userSvc, db, cfg)
 	userHandler := handler.NewUserHandler(userSvc)
-	serverHandler := handler.NewServerHandler(db, cfg, userLister, userActioner, channelCrypto, (func(serverID uint) *channel.Manager)(getChanMgr), onChannelMutated, onConfigChange)
+	serverHandler := handler.NewServerHandler(db, userLister, userActioner, channelCrypto, (func(serverID uint) *channel.Manager)(getChanMgr), onChannelMutated, onConfigChange)
 	banHandler := handler.NewBanHandler(db, (handler.OnBanChange)(onBanChange))
 	aclHandler := handler.NewACLHandler(db, onACLChange)
 	regUserHandler := handler.NewRegisteredUserHandler(db)
+	if len(hooks) != 0 {
+		aclHandler.CoreACL = hooks[0].ACL
+		serverHandler.Channels = hooks[0].Channels
+		regUserHandler.OnDelete = hooks[0].UnregisterLocalUser
+		regUserHandler.OnUpdate = hooks[0].UpdateLocalUser
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Logging)
@@ -131,34 +148,40 @@ func RouterWithMumbleAndIdentity(db *gorm.DB, cfg *config.Config, feFS fs.FS, us
 			r.Use(middleware.Auth(true, db, cfg, userSvc))
 			r.Get("/status", serverHandler.Status)
 			r.Get("/servers", serverHandler.List)
-			r.Get("/servers/{id}", serverHandler.Get)
-			r.Get("/servers/{id}/config", serverHandler.GetConfig)
-			r.Get("/servers/{id}/channels", serverHandler.GetChannels)
-			r.Get("/servers/{id}/users", serverHandler.GetUsers)
+			r.Group(func(r chi.Router) {
+				r.Use(requireActiveServer)
+				r.Get("/servers/{id}", serverHandler.Get)
+				r.Get("/servers/{id}/config", serverHandler.GetConfig)
+				r.Get("/servers/{id}/channels", serverHandler.GetChannels)
+				r.Get("/servers/{id}/users", serverHandler.GetUsers)
+			})
 		})
 
 		r.Group(func(r chi.Router) {
 			r.Use(middleware.Auth(true, db, cfg, userSvc))
 			r.Use(middleware.RequireRole("admin"))
 			r.Post("/servers", serverHandler.Create)
-			r.Patch("/servers/{id}", serverHandler.Update)
-			r.Delete("/servers/{id}", serverHandler.Delete)
-			r.Patch("/servers/{id}/config", serverHandler.UpdateConfig)
-			r.Post("/servers/{id}/channels", serverHandler.CreateChannel)
-			r.Patch("/servers/{id}/channels/{channelId}", serverHandler.UpdateChannel)
-			r.Delete("/servers/{id}/channels/{channelId}", serverHandler.DeleteChannel)
-			r.Get("/servers/{id}/channels/{channelId}/acl", aclHandler.Get)
-			r.Put("/servers/{id}/channels/{channelId}/acl", aclHandler.Put)
-			r.Post("/servers/{id}/users/{sessionId}/kick", serverHandler.KickUser)
-			r.Post("/servers/{id}/users/{sessionId}/mute", serverHandler.MuteUser)
-			r.Post("/servers/{id}/users/{sessionId}/ban", serverHandler.BanUser)
-			r.Get("/servers/{id}/bans", banHandler.List)
-			r.Post("/servers/{id}/bans", banHandler.Create)
-			r.Delete("/servers/{id}/bans/{banId}", banHandler.Delete)
-			r.Get("/servers/{id}/registered-users", regUserHandler.List)
-			r.Post("/servers/{id}/registered-users", regUserHandler.Create)
-			r.Patch("/servers/{id}/registered-users/{userId}", regUserHandler.Update)
-			r.Delete("/servers/{id}/registered-users/{userId}", regUserHandler.Delete)
+			r.Group(func(r chi.Router) {
+				r.Use(requireActiveServer)
+				r.Patch("/servers/{id}", serverHandler.Update)
+				r.Delete("/servers/{id}", serverHandler.Delete)
+				r.Patch("/servers/{id}/config", serverHandler.UpdateConfig)
+				r.Post("/servers/{id}/channels", serverHandler.CreateChannel)
+				r.Patch("/servers/{id}/channels/{channelId}", serverHandler.UpdateChannel)
+				r.Delete("/servers/{id}/channels/{channelId}", serverHandler.DeleteChannel)
+				r.Get("/servers/{id}/channels/{channelId}/acl", aclHandler.Get)
+				r.Put("/servers/{id}/channels/{channelId}/acl", aclHandler.Put)
+				r.Post("/servers/{id}/users/{sessionId}/kick", serverHandler.KickUser)
+				r.Post("/servers/{id}/users/{sessionId}/mute", serverHandler.MuteUser)
+				r.Post("/servers/{id}/users/{sessionId}/ban", serverHandler.BanUser)
+				r.Get("/servers/{id}/bans", banHandler.List)
+				r.Post("/servers/{id}/bans", banHandler.Create)
+				r.Delete("/servers/{id}/bans/{banId}", banHandler.Delete)
+				r.Get("/servers/{id}/registered-users", regUserHandler.List)
+				r.Post("/servers/{id}/registered-users", regUserHandler.Create)
+				r.Patch("/servers/{id}/registered-users/{userId}", regUserHandler.Update)
+				r.Delete("/servers/{id}/registered-users/{userId}", regUserHandler.Delete)
+			})
 			r.Get("/users", userHandler.List)
 			r.Patch("/users/{id}", userHandler.Update)
 			r.Delete("/users/{id}", userHandler.Delete)
@@ -185,6 +208,22 @@ func RouterWithMumbleAndIdentity(db *gorm.DB, cfg *config.Config, feFS fs.FS, us
 	}
 
 	return r
+}
+
+// requireActiveServer runs after route authentication and before any handler.
+func requireActiveServer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseUint(chi.URLParam(r, "id"), 10, 32)
+		if err != nil || id == 0 {
+			httputil.WriteError(w, http.StatusBadRequest, "Invalid server ID", "invalid_server_id", nil)
+			return
+		}
+		if uint(id) != database.DefaultVirtualServerID {
+			httputil.WriteError(w, http.StatusNotFound, "Server not found", "server_not_found", nil)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 const swaggerUIHTML = `<!DOCTYPE html>

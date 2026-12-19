@@ -17,7 +17,6 @@ import (
 	"github.com/dchote/go-mumble-server/internal/mumble"
 	"github.com/dchote/go-mumble-server/internal/rest"
 	"github.com/dchote/go-mumble-server/internal/transport"
-	pkgmumble "github.com/dchote/go-mumble-server/pkg/mumble"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
@@ -59,6 +58,15 @@ func (s *Server) ClientRuntime() *edge.ClientRuntime { return s.runtime }
 // graph. It must complete before Run; capabilities that need the Core's
 // registry (RemoteEdgeServer in core mode) are injected between the two.
 func (s *Server) Prepare(ctx context.Context) error {
+	const activeID = database.DefaultVirtualServerID
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := channel.EnsureRoot(tx, activeID); err != nil {
+			return fmt.Errorf("initialize root channel: %w", err)
+		}
+		return channel.PrepareRuntime(tx, activeID)
+	}); err != nil {
+		return fmt.Errorf("prepare channel storage: %w", err)
+	}
 	if err := config.EnsureMetaConfig(s.db, s.cfg); err != nil {
 		return fmt.Errorf("ensure meta config: %w", err)
 	}
@@ -66,7 +74,7 @@ func (s *Server) Prepare(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load meta config: %w", err)
 	}
-	serverCfg, err := config.LoadServerConfig(s.db, 1)
+	serverCfg, err := config.LoadServerConfig(s.db, activeID)
 	if err != nil {
 		return fmt.Errorf("load server config: %w", err)
 	}
@@ -74,7 +82,7 @@ func (s *Server) Prepare(ctx context.Context) error {
 	if err := database.EnsureDefaultVirtualServer(s.db, "Default", cfg.Host, cfg.MumblePort, cfg.MaxUsers, cfg.WelcomeText); err != nil {
 		return fmt.Errorf("ensure default virtual server: %w", err)
 	}
-	if err := config.EnsureServerConfig(s.db, 1, cfg); err != nil {
+	if err := config.EnsureServerConfig(s.db, activeID, cfg); err != nil {
 		return fmt.Errorf("ensure server config: %w", err)
 	}
 
@@ -85,15 +93,18 @@ func (s *Server) Prepare(ctx context.Context) error {
 			return err
 		}
 	} else {
-		certPEM, keyPEM, err = cert.GetOrCreateCertForVirtualServer(s.db, 1)
+		certPEM, keyPEM, err = cert.GetOrCreateCertForVirtualServer(s.db, activeID)
 		if err != nil {
 			return fmt.Errorf("load or create cert for virtual server: %w", err)
 		}
 	}
 
-	ms := mumble.NewServer(cfg, s.db, 1, nil)
+	ms := mumble.NewServer(cfg, s.db, activeID, nil)
 	if err := ms.IdentityAuthorityStatus(); err != nil {
 		return fmt.Errorf("initialize identity authority: %w", err)
+	}
+	if err := ms.ACLStorageStatus(); err != nil {
+		return fmt.Errorf("initialize ACL storage: %w", err)
 	}
 	localEdge := mumble.NewLocalEdge(ms)
 	runtime := edge.NewClientRuntime(edge.ClientRuntimeConfig{
@@ -111,45 +122,36 @@ func (s *Server) Prepare(ctx context.Context) error {
 	ms.SetUDPConn(runtime.UDPConn())
 
 	getChanMgr := func(serverID uint) *channel.Manager {
-		if serverID == 1 {
+		if serverID == activeID {
 			return ms.ChanManager()
 		}
 		return nil
 	}
 	onACLChange := func(serverID uint) {
-		if serverID == 1 {
+		if serverID == activeID {
 			ms.ACLEvaluator().InvalidateCache()
 			ms.RefreshSuppressStates()
 			ms.RefreshEnterStates()
 		}
 	}
 	onBanChange := func(serverID uint) {
-		if serverID == 1 {
+		if serverID == activeID {
 			ms.BanManager().Reload()
 		}
 	}
-	onChannelMutated := func(serverID uint, ch interface{}, channelID uint32, removed bool) {
-		if serverID != 1 {
-			return
-		}
-		if removed {
-			ms.BroadcastChannelRemove(channelID)
-		} else if c, ok := ch.(*pkgmumble.Channel); ok {
-			ms.BroadcastChannelState(c)
-		}
-	}
+
 	onConfigChange := func(serverID uint) {
-		if serverID != 1 {
+		if serverID != activeID {
 			return
 		}
-		serverCfg, err := config.LoadServerConfig(s.db, 1)
+		serverCfg, err := config.LoadServerConfig(s.db, activeID)
 		if err != nil {
 			return
 		}
 		ms.SetVoiceDebug(serverCfg.VoiceDebug)
 		ms.SetContentPolicy(serverCfg.AllowRecording, serverCfg.MaxTextMessageLength, serverCfg.MaxImageMessageLength)
 	}
-	handler := rest.RouterWithMumbleAndIdentity(s.db, cfg, s.feFS, &rest.MumbleUserAdapter{Manager: ms.UserManager(), Server: ms}, &rest.MumbleUserActionAdapter{Server: ms, ServerID: 1}, &rest.MumbleChannelCryptoAdapter{Server: ms, ServerID: 1}, getChanMgr, onACLChange, onBanChange, onChannelMutated, onConfigChange, ms.RevalidateUserNow)
+	handler := rest.RouterWithMumbleAndIdentity(s.db, cfg, s.feFS, &rest.MumbleUserAdapter{Manager: ms.UserManager(), Server: ms}, &rest.MumbleUserActionAdapter{Server: ms, ServerID: activeID}, &rest.MumbleChannelCryptoAdapter{Server: ms, ServerID: activeID}, getChanMgr, onACLChange, onBanChange, nil, onConfigChange, ms.RevalidateUserNow, rest.CoreHooks{ACL: ms, Channels: ms, UnregisterLocalUser: ms.UnregisterLocalUser, UpdateLocalUser: ms.UpdateLocalUser})
 
 	s.mu.Lock()
 	s.ms = ms
