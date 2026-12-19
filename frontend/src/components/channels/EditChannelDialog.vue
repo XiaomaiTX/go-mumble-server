@@ -63,13 +63,7 @@
         hint="Audio is shared across linked channels"
         persistent-hint
       />
-      <v-checkbox
-        v-model="form.is_temporary"
-        label="Temporary channel"
-        hide-details
-        density="compact"
-        class="mb-4"
-      />
+      <v-chip v-if="channel?.is_temporary" size="small" color="info">Temporary channel</v-chip>
     </v-form>
     <template #actions>
       <v-spacer />
@@ -103,7 +97,6 @@ const form = ref({
   description: '',
   position: 0,
   max_users: 0,
-  is_temporary: false,
   links: [],
 })
 const loading = ref(false)
@@ -128,7 +121,6 @@ watch([() => props.modelValue, () => props.channel], ([open, ch]) => {
       description: ch.description || '',
       position: ch.position ?? 0,
       max_users: ch.max_users ?? 0,
-      is_temporary: ch.is_temporary ?? false,
       links: (ch.links || []).map(Number),
     }
     error.value = ''
@@ -154,7 +146,6 @@ async function handleSubmit() {
       description: form.value.description || '',
       position: form.value.position ?? 0,
       max_users: form.value.max_users ?? 0,
-      is_temporary: form.value.is_temporary,
       links: form.value.links.map(Number),
     })
     emit('updated')

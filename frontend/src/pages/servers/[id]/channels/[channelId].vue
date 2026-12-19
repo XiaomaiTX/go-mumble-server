@@ -68,9 +68,10 @@ import EditChannelDialog from '@/components/channels/EditChannelDialog.vue'
 import CreateChannelDialog from '@/components/channels/CreateChannelDialog.vue'
 import ACLDialog from '@/components/channels/ACLDialog.vue'
 import api from '@/utils/api'
+import { useActiveServerRoute } from '@/utils/serverScope'
 
 const route = useRoute()
-const serverId = computed(() => route.params.id)
+const { serverId, isCurrentServer } = useActiveServerRoute()
 const channelId = computed(() => route.params.channelId)
 const channel = ref(null)
 const channelTree = ref([])
@@ -109,11 +110,11 @@ function findChannel(tree, id) {
 }
 
 async function loadChannel() {
-  if (!serverId.value || !channelId.value) return
+  if (!isCurrentServer() || !channelId.value) return
   loading.value = true
   error.value = ''
   try {
-    const tree = await api.get(`/servers/${serverId.value}/channels`)
+    const tree = await api.get(`/servers/${serverId}/channels`)
     channelTree.value = tree
     channel.value = findChannel(tree, channelId.value)
   } catch (e) {
@@ -124,7 +125,7 @@ async function loadChannel() {
 }
 
 onMounted(loadChannel)
-watch([serverId, channelId], loadChannel)
+watch(channelId, loadChannel)
 </script>
 
 <style scoped>

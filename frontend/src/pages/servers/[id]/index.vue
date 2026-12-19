@@ -11,16 +11,6 @@
           </template>
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-cog" title="Configuration" :to="`/servers/${serverId}/config`" />
-            <v-tooltip location="top" text="This has not been tested yet">
-              <template #activator="{ props: tooltipProps }">
-                <v-list-item
-                  v-bind="tooltipProps"
-                  prepend-icon="mdi-delete"
-                  title="Delete server"
-                  @click="showDeleteConfirm = true"
-                />
-              </template>
-            </v-tooltip>
           </v-list>
         </v-menu>
       </template>
@@ -115,14 +105,6 @@
         </tbody>
       </v-table>
 
-      <StandardDialog v-model="showDeleteConfirm" title="Delete server?" max-width="400" @close="showDeleteConfirm = false">
-        <p>Are you sure you want to delete "{{ server?.name || 'this server' }}"?</p>
-        <template #actions>
-          <v-spacer />
-          <v-btn variant="text" class="mr-2" @click="showDeleteConfirm = false">Cancel</v-btn>
-          <v-btn color="error" variant="elevated" :loading="deleteServerLoading" @click="confirmDeleteServer">Delete</v-btn>
-        </template>
-      </StandardDialog>
       <CreateChannelDialog
         v-model="showCreateChannelDialog"
         :server-id="serverId"
@@ -258,7 +240,6 @@
 
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
 import { useStore } from 'vuex'
 import StandardCard from '@/components/common/StandardCard.vue'
 import BackButton from '@/components/common/BackButton.vue'
@@ -269,9 +250,9 @@ import EditChannelDialog from '@/components/channels/EditChannelDialog.vue'
 import ServerStatusInfo from '@/components/servers/ServerStatusInfo.vue'
 import ACLDialog from '@/components/channels/ACLDialog.vue'
 import api from '@/utils/api'
+import { isActiveServerId, useActiveServerRoute } from '@/utils/serverScope'
 
-const route = useRoute()
-const router = useRouter()
+const { serverId, isCurrentServer } = useActiveServerRoute()
 const store = useStore()
 const server = ref(null)
 const channelTree = ref([])
@@ -289,9 +270,7 @@ const regUsers = ref([])
 const showAddRegUser = ref(false)
 const newRegUser = ref({ name: '', password: '' })
 const addRegUserLoading = ref(false)
-const showDeleteConfirm = ref(false)
 
-const serverId = computed(() => route.params.id)
 const isAdmin = computed(() => store.getters['auth/isAdmin'])
 
 function countChannels(channels) {
@@ -309,7 +288,6 @@ const aclChannel = ref(null)
 const showDeleteChannelDialog = ref(false)
 const deletingChannel = ref(null)
 const deleteChannelLoading = ref(false)
-const deleteServerLoading = ref(false)
 const showKickDialog = ref(false)
 const showMuteDialog = ref(false)
 const showBanDialog = ref(false)
@@ -321,6 +299,7 @@ const banReason = ref('')
 const userActionLoading = ref(false)
 
 function openCreateChannel(parent) {
+  if (parent?.is_temporary) return
   createChannelParentId.value = parent?.id ?? 0
   showCreateChannelDialog.value = true
 }
@@ -338,7 +317,7 @@ function openDeleteChannel(ch) {
 }
 
 function handleUserAction({ user, action }) {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (action === 'mute') {
     muteTarget.value = user
     showMuteDialog.value = true
@@ -354,11 +333,11 @@ function handleUserAction({ user, action }) {
 }
 
 async function confirmMute() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!muteTarget.value) return
   userActionLoading.value = true
   try {
-    await api.post(`/servers/${serverId.value}/users/${muteTarget.value.session_id}/mute`, { mute: !muteTarget.value.mute })
+    await api.post(`/servers/${serverId}/users/${muteTarget.value.session_id}/mute`, { mute: !muteTarget.value.mute })
     showMuteDialog.value = false
     muteTarget.value = null
     loadUsers()
@@ -370,11 +349,11 @@ async function confirmMute() {
 }
 
 async function confirmKick() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!kickTarget.value) return
   userActionLoading.value = true
   try {
-    await api.post(`/servers/${serverId.value}/users/${kickTarget.value.session_id}/kick`, { reason: kickReason.value || undefined })
+    await api.post(`/servers/${serverId}/users/${kickTarget.value.session_id}/kick`, { reason: kickReason.value || undefined })
     showKickDialog.value = false
     kickTarget.value = null
     kickReason.value = ''
@@ -387,11 +366,11 @@ async function confirmKick() {
 }
 
 async function confirmBan() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!banTarget.value) return
   userActionLoading.value = true
   try {
-    await api.post(`/servers/${serverId.value}/users/${banTarget.value.session_id}/ban`, { reason: banReason.value || undefined })
+    await api.post(`/servers/${serverId}/users/${banTarget.value.session_id}/ban`, { reason: banReason.value || undefined })
     showBanDialog.value = false
     banTarget.value = null
     banReason.value = ''
@@ -403,27 +382,12 @@ async function confirmBan() {
     userActionLoading.value = false
   }
 }
-async function confirmDeleteServer() {
-  if (!isAdmin.value) return
-  if (!server.value?.id) return
-  deleteServerLoading.value = true
-  try {
-    await api.delete(`/servers/${server.value.id}`)
-    showDeleteConfirm.value = false
-    router.push('/servers')
-  } catch (e) {
-    error.value = e.message || 'Failed to delete server'
-  } finally {
-    deleteServerLoading.value = false
-  }
-}
-
 async function confirmDeleteChannel() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!deletingChannel.value) return
   deleteChannelLoading.value = true
   try {
-    await api.delete(`/servers/${serverId.value}/channels/${deletingChannel.value.id}`)
+    await api.delete(`/servers/${serverId}/channels/${deletingChannel.value.id}`)
     showDeleteChannelDialog.value = false
     deletingChannel.value = null
     loadChannels()
@@ -435,18 +399,20 @@ async function confirmDeleteChannel() {
 }
 
 async function loadServer() {
+  if (!isCurrentServer()) return
   try {
     const list = await api.get('/servers')
-    server.value = list.find((s) => String(s.id) === String(serverId.value)) || { id: serverId.value, name: `Server ${serverId.value}` }
+    server.value = list.find((s) => isActiveServerId(s.id)) ?? null
   } catch (e) {
     error.value = e.message || 'Failed to load server'
   }
 }
 
 async function loadChannels() {
+  if (!isCurrentServer()) return
   channelsLoading.value = true
   try {
-    channelTree.value = await api.get(`/servers/${serverId.value}/channels`)
+    channelTree.value = await api.get(`/servers/${serverId}/channels`)
   } catch (e) {
     error.value = e.message || 'Failed to load channels'
   } finally {
@@ -455,9 +421,10 @@ async function loadChannels() {
 }
 
 async function loadUsers() {
+  if (!isCurrentServer()) return
   usersLoading.value = true
   try {
-    users.value = await api.get(`/servers/${serverId.value}/users`)
+    users.value = await api.get(`/servers/${serverId}/users`)
   } catch (e) {
     error.value = e.message || 'Failed to load users'
   } finally {
@@ -466,6 +433,7 @@ async function loadUsers() {
 }
 
 async function loadBans() {
+  if (!isCurrentServer()) return
   if (!isAdmin.value) {
     bans.value = []
     bansLoading.value = false
@@ -473,7 +441,7 @@ async function loadBans() {
   }
   bansLoading.value = true
   try {
-    bans.value = await api.get(`/servers/${serverId.value}/bans`)
+    bans.value = await api.get(`/servers/${serverId}/bans`)
   } catch (e) {
     error.value = e.message || 'Failed to load bans'
   } finally {
@@ -482,14 +450,14 @@ async function loadBans() {
 }
 
 async function submitBan() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!newBan.value.address && !newBan.value.hash) {
     error.value = 'Address or hash required'
     return
   }
   addBanLoading.value = true
   try {
-    await api.post(`/servers/${serverId.value}/bans`, {
+    await api.post(`/servers/${serverId}/bans`, {
       address: newBan.value.address || undefined,
       hash: newBan.value.hash || undefined,
       reason: newBan.value.reason || '',
@@ -505,9 +473,9 @@ async function submitBan() {
 }
 
 async function deleteBan(b) {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   try {
-    await api.delete(`/servers/${serverId.value}/bans/${b.id}`)
+    await api.delete(`/servers/${serverId}/bans/${b.id}`)
     loadBans()
   } catch (e) {
     error.value = e.message || 'Failed to delete ban'
@@ -515,6 +483,7 @@ async function deleteBan(b) {
 }
 
 async function loadRegUsers() {
+  if (!isCurrentServer()) return
   if (!isAdmin.value) {
     regUsers.value = []
     regUsersLoading.value = false
@@ -522,7 +491,7 @@ async function loadRegUsers() {
   }
   regUsersLoading.value = true
   try {
-    regUsers.value = await api.get(`/servers/${serverId.value}/registered-users`)
+    regUsers.value = await api.get(`/servers/${serverId}/registered-users`)
   } catch (e) {
     error.value = e.message || 'Failed to load registered users'
   } finally {
@@ -531,14 +500,14 @@ async function loadRegUsers() {
 }
 
 async function submitRegUser() {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   if (!newRegUser.value.name?.trim()) {
     error.value = 'Name is required'
     return
   }
   addRegUserLoading.value = true
   try {
-    await api.post(`/servers/${serverId.value}/registered-users`, {
+    await api.post(`/servers/${serverId}/registered-users`, {
       name: newRegUser.value.name.trim(),
       password: newRegUser.value.password || undefined,
     })
@@ -553,36 +522,22 @@ async function submitRegUser() {
 }
 
 async function deleteRegUser(u) {
-  if (!isAdmin.value) return
+  if (!isCurrentServer() || !isAdmin.value) return
   try {
-    await api.delete(`/servers/${serverId.value}/registered-users/${u.user_id}`)
+    await api.delete(`/servers/${serverId}/registered-users/${u.user_id}`)
     loadRegUsers()
   } catch (e) {
     error.value = e.message || 'Failed to delete user'
   }
 }
 
-onMounted(() => {
-  loadServer().then(() => {
-    loadChannels()
-    loadUsers()
-    if (isAdmin.value) {
-      loadBans()
-      loadRegUsers()
-    }
-  })
-})
-
-watch(serverId, () => {
-  loadServer()
+onMounted(async () => {
+  await loadServer()
   loadChannels()
   loadUsers()
   if (isAdmin.value) {
     loadBans()
     loadRegUsers()
-  } else {
-    bans.value = []
-    regUsers.value = []
   }
 })
 

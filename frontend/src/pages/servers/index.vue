@@ -3,17 +3,6 @@
     <StandardCard>
       <template #header>
         <span class="text-h5 header-title">Virtual Servers</span>
-        <v-spacer />
-        <v-btn
-          v-if="isAdmin"
-          color="primary"
-          variant="elevated"
-          size="small"
-          @click="showCreate = true"
-        >
-          <v-icon start size="small">mdi-plus</v-icon>
-          Create server
-        </v-btn>
       </template>
       <v-alert v-if="error" type="error" density="compact" class="mb-4">{{ error }}</v-alert>
       <v-sheet v-if="loading">
@@ -41,32 +30,20 @@
         </template>
       </v-data-table>
       <p v-else class="text-body-2 text-medium-emphasis">No virtual servers.</p>
-
-      <CreateServerDialog
-        v-model="showCreate"
-        default-host="0.0.0.0"
-        :default-port="status?.mumble_port || 64738"
-        @created="onCreated"
-      />
     </StandardCard>
   </v-container>
 </template>
 
 <script setup>
-import { computed, ref, onMounted } from 'vue'
-import { useStore } from 'vuex'
+import { ref, onMounted } from 'vue'
 import StandardCard from '@/components/common/StandardCard.vue'
-import CreateServerDialog from '@/components/servers/CreateServerDialog.vue'
 import api from '@/utils/api'
+import { isActiveServerId } from '@/utils/serverScope'
 
-const store = useStore()
 const servers = ref([])
-const status = ref(null)
 const serverStats = ref({})
 const error = ref('')
 const loading = ref(true)
-const showCreate = ref(false)
-const isAdmin = computed(() => store.getters['auth/isAdmin'])
 
 const headers = [
   { title: 'Name', key: 'name', sortable: true },
@@ -105,34 +82,16 @@ async function loadServerStats(serverList) {
   serverStats.value = stats
 }
 
-async function loadServers() {
+onMounted(async () => {
   try {
     const list = await api.get('/servers')
-    servers.value = list
-    await loadServerStats(list)
-  } catch (e) {
-    error.value = e.message || 'Failed to load servers'
-  } finally {
-    loading.value = false
-  }
-}
-
-onMounted(async () => {
-  loading.value = true
-  try {
-    const [srvList, st] = await Promise.all([api.get('/servers'), api.get('/status').catch(() => null)])
-    servers.value = srvList
-    status.value = st
-    await loadServerStats(srvList)
+    servers.value = list.filter((server) => isActiveServerId(server.id))
+    await loadServerStats(servers.value)
   } catch (e) {
     error.value = e.message || 'Failed to load servers'
   } finally {
     loading.value = false
   }
 })
-
-function onCreated() {
-  loadServers()
-}
 </script>
 

@@ -27,7 +27,7 @@
               <v-btn icon="mdi-dots-vertical" variant="text" size="x-small" v-bind="menuProps" />
             </template>
             <v-list density="compact">
-              <v-list-item prepend-icon="mdi-plus" title="Create subchannel" @click="$emit('create-sub', channel)" />
+              <v-list-item v-if="!channel.is_temporary" prepend-icon="mdi-plus" title="Create subchannel" @click="$emit('create-sub', channel)" />
               <v-list-item prepend-icon="mdi-pencil" title="Edit" @click="$emit('edit', channel)" />
               <v-list-item prepend-icon="mdi-shield-account" title="ACL" @click="$emit('acl', channel)" />
               <v-list-item

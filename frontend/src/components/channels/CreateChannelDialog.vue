@@ -58,13 +58,6 @@
         autocomplete="off"
         class="mb-4"
       />
-      <v-checkbox
-        v-model="form.is_temporary"
-        label="Temporary channel"
-        hide-details
-        density="compact"
-        class="mb-4"
-      />
     </v-form>
     <template #actions>
       <v-spacer />
@@ -97,7 +90,7 @@ const parentOptions = computed(() => {
   const flat = []
   const add = (chs, prefix = '') => {
     for (const c of chs || []) {
-      flat.push({ id: c.id, name: prefix + (c.name || 'Unnamed') })
+      if (!c.is_temporary) flat.push({ id: c.id, name: prefix + (c.name || 'Unnamed') })
       if (c.children?.length) add(c.children, prefix + '  ')
     }
   }
@@ -111,7 +104,6 @@ const form = ref({
   description: '',
   position: 0,
   max_users: 0,
-  is_temporary: false,
 })
 const loading = ref(false)
 const error = ref('')
@@ -120,12 +112,11 @@ watch([() => props.modelValue, () => props.parentId, () => props.channels], ([op
   if (open) {
     const rootId = chs?.[0]?.id ?? 0
     form.value = {
-      parent_id: (pid === 0 || pid == null) ? rootId : pid,
+      parent_id: parentOptions.value.some(item => item.id === pid) ? pid : rootId,
       name: '',
       description: '',
       position: 0,
       max_users: 0,
-      is_temporary: false,
     }
     error.value = ''
   }
@@ -149,7 +140,6 @@ async function handleSubmit() {
       name: form.value.name.trim(),
       description: form.value.description || '',
       position: form.value.position || 0,
-      is_temporary: form.value.is_temporary,
       max_users: form.value.max_users || 0,
     })
     emit('created', ch)

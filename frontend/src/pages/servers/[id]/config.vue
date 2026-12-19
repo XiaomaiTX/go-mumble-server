@@ -150,14 +150,13 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted } from 'vue'
 import StandardCard from '@/components/common/StandardCard.vue'
 import BackButton from '@/components/common/BackButton.vue'
 import api from '@/utils/api'
+import { useActiveServerRoute } from '@/utils/serverScope'
 
-const route = useRoute()
-const serverId = computed(() => route.params.id)
+const { serverId, isCurrentServer } = useActiveServerRoute()
 
 const form = ref({
   name: '',
@@ -182,10 +181,11 @@ const success = ref(false)
 onMounted(loadConfig)
 
 async function loadConfig() {
+  if (!isCurrentServer()) return
   try {
     const [serverRes, configRes] = await Promise.all([
-      api.get(`/servers/${serverId.value}`),
-      api.get(`/servers/${serverId.value}/config`),
+      api.get(`/servers/${serverId}`),
+      api.get(`/servers/${serverId}/config`),
     ])
     form.value = {
       name: serverRes.name || '',
@@ -209,19 +209,20 @@ async function loadConfig() {
 }
 
 async function handleSave() {
+  if (!isCurrentServer()) return
   error.value = ''
   success.value = false
   loading.value = true
   try {
     await Promise.all([
-      api.patch(`/servers/${serverId.value}`, {
+      api.patch(`/servers/${serverId}`, {
         name: form.value.name,
         host: form.value.host,
         port: form.value.port,
         max_users: form.value.max_users,
         welcome_text: form.value.welcome_text,
       }),
-      api.patch(`/servers/${serverId.value}/config`, {
+      api.patch(`/servers/${serverId}/config`, {
         max_users: form.value.max_users,
         max_bandwidth: form.value.max_bandwidth,
         welcome_text: form.value.welcome_text,

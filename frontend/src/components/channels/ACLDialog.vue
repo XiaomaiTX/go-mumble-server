@@ -11,12 +11,24 @@
       Access control for {{ channel?.name || 'channel' }}. Changes apply to this channel and optionally sub-channels.
     </p>
 
-    <v-tabs v-model="activeTab" density="compact" class="mb-4">
+    <v-alert v-if="channel?.is_temporary" type="info" density="compact" class="mb-4">
+      Temporary channel ACLs are read-only.
+    </v-alert>
+    <v-checkbox
+      v-else
+      v-model="inheritACLs"
+      label="Inherit ACLs from the parent channel"
+      density="compact"
+      hide-details
+      :disabled="!loaded"
+      class="mb-4"
+    />
+    <v-tabs v-if="!channel?.is_temporary" v-model="activeTab" density="compact" class="mb-4">
       <v-tab value="groups">Groups</v-tab>
       <v-tab value="acls">ACL entries</v-tab>
     </v-tabs>
 
-    <v-window v-model="activeTab" class="mb-4">
+    <v-window v-if="!channel?.is_temporary" v-model="activeTab" class="mb-4">
       <v-window-item value="groups">
         <div class="d-flex align-center mb-3">
           <v-btn size="small" color="primary" variant="tonal" @click="addGroup">Add group</v-btn>
@@ -195,7 +207,7 @@
     <template #actions>
       <v-spacer />
       <v-btn variant="text" @click="model = false">Cancel</v-btn>
-      <v-btn color="primary" :loading="saving" :disabled="!dirty" @click="save">Save</v-btn>
+      <v-btn v-if="!channel?.is_temporary" color="primary" :loading="saving" :disabled="!loaded || !dirty" @click="save">Save</v-btn>
     </template>
   </StandardDialog>
 </template>
@@ -219,6 +231,10 @@ watch(model, (v) => emit('update:modelValue', v))
 
 const error = ref('')
 const saving = ref(false)
+const loaded = ref(false)
+const inheritACLs = ref(true)
+const originalInheritACLs = ref(true)
+let loadSequence = 0
 const activeTab = ref('groups')
 const editedGroups = ref([])
 const editedACLs = ref([])
@@ -230,7 +246,8 @@ const permField = ref('grant')
 const permEditValue = ref(0)
 
 const dirty = computed(() => {
-  return JSON.stringify(editedGroups.value) !== JSON.stringify(originalGroups.value) ||
+  return inheritACLs.value !== originalInheritACLs.value ||
+    JSON.stringify(editedGroups.value) !== JSON.stringify(originalGroups.value) ||
     JSON.stringify(editedACLs.value.map(normalizeACL)) !== JSON.stringify(originalACLs.value.map(normalizeACL))
 })
 
@@ -273,7 +290,7 @@ function removeGroup(i) {
 function addACL() {
   editedACLs.value.push({
     selectorType: 'group',
-    priority: editedACLs.value.length,
+    priority: Math.max(-1, ...editedACLs.value.map((a) => a.priority ?? 0)) + 1,
     apply_here: true,
     apply_subs: true,
     eval_here: false,
@@ -310,10 +327,14 @@ function togglePerm(val) {
 }
 
 watch([() => props.modelValue, () => props.channel, () => props.serverId], async ([open, ch, sid]) => {
-  if (open && ch && sid) {
+  const sequence = ++loadSequence
+  loaded.value = false
+  if (open && ch && sid && !ch.is_temporary) {
     error.value = ''
     try {
       const data = await api.get(`/servers/${sid}/channels/${ch.id}/acl`)
+      if (sequence !== loadSequence) return
+      inheritACLs.value = originalInheritACLs.value = data.inherit_acls ?? true
       editedGroups.value = (data.groups || []).map((g) => ({
         name: g.name,
         inherit: g.inherit ?? true,
@@ -336,7 +357,9 @@ watch([() => props.modelValue, () => props.channel, () => props.serverId], async
       }))
       originalGroups.value = JSON.parse(JSON.stringify(editedGroups.value))
       originalACLs.value = editedACLs.value.map(normalizeACL)
+      loaded.value = true
     } catch (e) {
+      if (sequence !== loadSequence) return
       error.value = e.message || 'Failed to load ACL'
       editedGroups.value = []
       editedACLs.value = []
@@ -347,7 +370,7 @@ watch([() => props.modelValue, () => props.channel, () => props.serverId], async
 }, { immediate: true })
 
 async function save() {
-  if (!props.channel || !props.serverId) return
+  if (!props.channel || props.channel.is_temporary || !props.serverId || !loaded.value) return
   saving.value = true
   error.value = ''
   try {
@@ -358,9 +381,9 @@ async function save() {
       add_user_ids: g.add_user_ids || [],
       remove_user_ids: g.remove_user_ids || [],
     }))
-    const acls = editedACLs.value.map((a, i) => {
+    const acls = editedACLs.value.map((a) => {
       const out = {
-        priority: i,
+        priority: a.priority,
         apply_here: a.apply_here,
         apply_subs: a.apply_subs,
         eval_here: a.eval_here,
@@ -383,7 +406,7 @@ async function save() {
       }
       return out
     })
-    await api.put(`/servers/${props.serverId}/channels/${props.channel.id}/acl`, { groups, acls })
+    await api.put(`/servers/${props.serverId}/channels/${props.channel.id}/acl`, { groups, acls, inherit_acls: inheritACLs.value })
     originalGroups.value = JSON.parse(JSON.stringify(editedGroups.value))
     originalACLs.value = editedACLs.value.map(normalizeACL)
     model.value = false
